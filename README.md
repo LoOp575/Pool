@@ -32,9 +32,14 @@ Pool Intelligence bukan coin picker. Projek ini menjawab satu pertanyaan untuk s
 Pipeline-nya:
 
 ```
-DexScreener discovery          ← cari kandidat (filter ONLY, tanpa formula)
+DexScreener discovery          ← cari kandidat (semua chain & DEX)
         ↓
-Candidate scanner              ← gate: liquidity, volume, aktivitas
+Gate kandidat                  ← likuiditas, volume 1h, minimal 1 buy
+        ↓
+Radar fase (POOL-INTEL-6)      ← snapshot flow + OHLCV top-N
+  ├─ sideway_score             ← akumulasi: ATR rapat, harga bolak-balik
+  └─ prepump_score             ← ignition: volume mendahului harga
+        ↓  label: DEAD / SIDEWAY / PRE-PUMP / RUNNING / LATE
         ↓
 Review (per pool):
   ├─ Live snapshot (Jalur B)   ← Merton jump-diffusion, selalu jalan
@@ -49,7 +54,8 @@ Decision                       ← MASUK / TUNGGU / REBALANCE
 
 | File | Peran |
 |---|---|
-| `scanner.py` | Discovery DexScreener, filter kandidat, Review pool (`scan()`, `review_pair()`) |
+| `scanner.py` | Discovery DexScreener, gate kandidat, **skor fase radar**, Review pool (`scan()`, `review_pair()`) |
+| `radar_state.py` | Cache candle (TTL) + histori snapshot lokal untuk delta likuiditas/volume |
 | `dlmm_lp_engine.py` | Engine prediksi: math → regime → range → bin → liquidity → Monte Carlo → risk → rebalance |
 | `dlmm_cli.py` | CLI untuk menjalankan engine dari file candle JSON |
 | `static/index.html` | Dashboard satu file (radar + halaman Review) |
@@ -57,29 +63,57 @@ Decision                       ← MASUK / TUNGGU / REBALANCE
 | `server.py` | Router API bersama: validasi parameter, error 400/404/502, encode JSON aman |
 | `web_terminal.py` | Server HTTP lokal untuk dashboard + API yang sama |
 | `vercel.json` | Rewrite route ke handler API dan dashboard |
-| `FORMULA_ENGINE.md` | Dokumen rumus lengkap (status formula, kontrak probabilitas, POOL-INTEL-5) |
+| `backtest_radar.py` | Walk-forward backtest label fase: presisi/recall + probabilitas + interval Wilson |
+| `FORMULA_ENGINE.md` | Dokumen rumus lengkap (status formula, kontrak probabilitas, POOL-INTEL-6) |
 | `DLMM_ENGINE.md` | Catatan engine DLMM & daftar pekerjaan sebelum pakai modal |
 
-Engine versi: **`POOL-INTEL-5`** (moving-block bootstrap, risk score tunggal, kontrak horizon eksplisit).
+Engine versi: **`POOL-INTEL-6`** (radar fase sideway/pre-pump di atas `POOL-INTEL-5`: moving-block bootstrap, risk score tunggal, kontrak horizon eksplisit).
 
 ---
 
 ## Cara kerja inti
 
-### 1. Discovery via DexScreener
+### 1. Discovery + radar fase
 
-`scan()` mengambil kandidat dari DexScreener (semua chain), lalu menerapkan gate — **tanpa formula apa pun di tahap ini** (peran scanner = `FILTER_ONLY`):
+`scan()` mengambil pair dari DexScreener (semua chain, semua DEX), lalu bekerja berjenjang.
+Peran scanner sekarang `FILTER_PLUS_PHASE`: gate tetap penyaring, tetapi label fase memakai rumus.
 
-- Group per `chain + base token`, pilih pair dengan likuiditas tertinggi.
-- Likuiditas ≥ **$10.000**.
-- Minimal **1 buy dalam 1 jam** dan **volume 1h > 0**.
-- Diurutkan murni berdasarkan aktivitas (tx 1h → vol 1h → likuiditas → tx 6h → vol 6h).
-  Scan **tidak** memberi skor umur: radar tetap `FILTER_ONLY`, tanpa formula.
-- Prioritas umur hanya dipakai saat Review lewat `fresh_entry_score` (1–3 hari paling
-  diuntungkan, token tua dipenalti) — jadi urutan radar tidak menyembunyikan token tua,
-  tetapi rekomendasi LP tetap mempertimbangkan umur.
+**Tahap 0 — gate (tanpa formula).** Group per `chain + base token` (pair likuiditas tertinggi),
+likuiditas ≥ **$10.000**, volume 1h > 0, minimal **1 buy dalam 1 jam**.
 
-Hasilnya: daftar target (token, chain, DEX, age, vol, buy/sell, likuiditas) yang siap di-Review.
+**Tahap 1 — skor snapshot (tanpa API tambahan).** Dari satu respons DexScreener dihitung
+`vol_accel = v1 / (v24/24)`, `tx_accel`, `buy_slope = buy_ratio_m5 − buy_ratio_h6`,
+`turnover = v1/likuiditas`, identitas meme (`memecoin_score`), kualitas likuiditas,
+dan `safety`. `radar_state.py` menyimpan snapshot ringkas per pair sehingga delta
+**inflow likuiditas** dan **delta volume** bisa dihitung antar scan tanpa request baru.
+
+**Tahap 2 — deep scan top-N (default 8, maks 20).** Hanya kandidat teratas yang ditarik
+candle OHLCV-nya dari GeckoTerminal (kuota ~26 call/menit dijaga, hasilnya di-cache 120 detik):
+
+- `sideway_score` — ATR14 vs ATR50 mengkerut, drift rendah (harga bolak-balik, bukan tren),
+  volatilitas absolut kalem, harga tidak menempel tepi range, volume tidak meledak.
+- `prepump_score` — volume mendahului harga: `vol_z` (volume 5 bar terakhir vs baseline),
+  `price_lag` (harga belum bergerak), kedekatan ke high 24 jam, dan `buy_slope`.
+
+**Tahap 3 — label fase.** `DEAD`, `SIDEWAY`, `PRE-PUMP`, `RUNNING`, `LATE`, `NEUTRAL`.
+Urutannya penting: pool yang sudah lari (`h1 ≥ 30%` atau `h24 ≥ 120%`) divonis `LATE`
+sebelum skor pre-pump sempat menang, dan pool tanpa aktivitas (`turnover 1h < 0,5%`) divonis
+`DEAD` sebelum skor sideway yang tinggi menipu.
+
+**Tahap 4 — skor radar.**
+
+```
+radar = 100 × (0.28·max(sideway, prepump) + 0.18·fee_potential + 0.14·flow
+             + 0.12·liquidity_quality + 0.10·meme + 0.10·safety + 0.08·accumulation)
+radar = radar × penalti_fase     (DEAD 0.30 · LATE 0.65 · NEUTRAL 0.85 · RUNNING 0.95)
+```
+
+Baris tanpa candle **tidak dikarang**: `has_ohlcv: false`, `stage_basis: "snapshot"`,
+`stage_confidence: "LOW"`, dan `warnings` menyebut bahwa fase dibaca dari snapshot saja.
+
+Hasilnya: daftar target lengkap — **alamat token & pair**, chain, DEX, umur, volume
+m5/1h/6h/24h, txns, likuiditas, harga, `sideway`, `prepump`, `flow`, `fee_potential`,
+`safety`, `radar`, `stage`, `reasons[]`, `warnings[]` — siap di-Review.
 
 ### 2. Prediksi range (dua jalur, tidak boleh dicampur)
 
@@ -186,8 +220,8 @@ git clone https://github.com/LoOp575/Pool.git
 cd Pool
 
 # verifikasi instalasi
-python3 -m unittest          # 53 test engine + scanner + router API
-node test_dashboard_ui.js    # test harness dashboard (opsional)
+python3 -m unittest          # 71 test engine + scanner + router API
+node test_dashboard_ui.js    # 36 cek harness dashboard (opsional)
 ```
 
 Endpoint yang dipakai semuanya publik tanpa autentikasi: DexScreener, GeckoTerminal, Meteora datapi.
@@ -204,7 +238,12 @@ Scan penuh, output JSON ke stdout:
 python3 scanner.py > scan.json
 ```
 
-Atau lebih fleksibel lewat Python (signature: `scan(limit=None, meteora=None)`):
+Atau lebih fleksibel lewat Python:
+
+```python
+scan(limit=None, meteora=None, meme=None, stage=None, deep=8,
+     max_age_h=None, min_liq=None, max_liq=None)
+```
 
 ```bash
 # 20 kandidat teratas, hanya pool Meteora DLMM
@@ -217,9 +256,29 @@ print(json.dumps(scan(20, True), indent=2))
 
 Field penting hasil `scan()`:
 
-- `rows[]` — kandidat: `base`, `chain`, `dex`, `pair`, `price`, `age_days`, `volume_1h/6h/24h`, `buys_1h`, `liquidity`, `meteora`, `url`.
-- `funnel` — berapa pair tersaring di tiap gate (`discovered → chains → liquidity → volume → activity → final`).
-- `filters` — konfigurasi gate yang dipakai.
+- `rows[]` — kandidat: `token_address`, `pair_address`, `chain`, `dex`, `base`, `name`, `url`,
+  `price`, `age_h`/`age_days`, `volume_m5/1h/6h/24h`, `txns_*`, `buys_1h`/`sells_1h`,
+  `liquidity`, `meme_score`, `fresh_score`, `sideway`, `prepump`, `flow_score`,
+  `fee_potential`, `safety`, `accumulation`, `radar`, `stage`, `stage_basis`,
+  `stage_confidence`, `reasons[]`, `warnings[]`, `features` (bila ada candle),
+  `snapshot` (delta histori), `has_ohlcv`, `candles`, `meteora`, `url`, `gmgn_url`.
+- `funnel` — berapa pair tersaring di tiap gate (`discovered → chains → liquidity → volume →
+  activity → final`) plus `deep_scanned`, `with_ohlcv`, dan `stages` (hitungan per fase).
+- `filters` — konfigurasi gate + filter yang dipakai.
+
+Contoh memanggil hanya fase tertentu:
+
+```bash
+python3 -c "from scanner import scan; print([r['base'] for r in scan(20, stage='pre-pump', deep=8)['rows']])"
+```
+
+Backtest label fase (walk-forward, definisi pump **+100% dalam 24 jam**):
+
+```bash
+python3 backtest_radar.py --synthetic 40 --out /tmp/bt.json      # offline, harness
+python3 backtest_radar.py --scan 40 --save-pools /tmp/pools.json # butuh jaringan
+python3 backtest_radar.py --pools /tmp/pools.json --step 4       # ulangi tanpa API
+```
 
 Review satu pool dari CLI (jalankan Jalur A + B, sama seperti tombol REVIEW di dashboard):
 
@@ -280,18 +339,24 @@ python3 web_terminal.py --host 0.0.0.0 --port 8000
 
 Buka `http://localhost:8000`. Alur pemakaian:
 
-1. Klik **SCAN** — memuat target dari DexScreener (gate yang sama dengan `scanner.py`).
-2. Klik salah satu baris target — kartu **SELECTED** menampilkan age, volume, buy/sell, likuiditas.
-3. Klik **REVIEW** (atau kartu SELECTED) — halaman Review penuh: keputusan, kenapa, range LP + posisi harga, probabilitas turun/tetap/naik, waktu jebol, MATH HISTORICAL (bila ada candle asli), nilai untuk LP, fee APR/fee yield/IL proxy.
+1. Klik **SCAN** — memuat target + label fase dari `scanner.py` (gate yang sama, deep scan top-N).
+2. Tabel radar menampilkan **FASE** (`PRE-PUMP`/`SIDEWAY`/…), **RADAR**, **VOL 1H + akselerasi**,
+   **BUY RATIO**, **LIQ**, **UMUR**, dan **alamat token** (dipotong; versi lengkap di panel detail).
+3. Chip filter: **SEMUA · PRE-PUMP · SIDEWAY · FRESH <72J · METEORA · MEME** — menyaring di browser,
+   tidak menambah request API.
+4. Klik baris target — panel **DETAIL KANDIDAT** menampilkan alamat token/pair, volume m5/1h/6h/24h,
+   txns, likuiditas, harga, skor `sideway`/`prepump`/`flow`/`fee`/`safety`, `snapshot.samples`,
+   plus `reasons[]`/`warnings[]` dan tautan DexScreener/GMGN + tombol salin alamat.
+5. Klik **REVIEW** — halaman Review penuh: keputusan, kenapa, range LP + posisi harga, probabilitas turun/tetap/naik, waktu jebol, MATH HISTORICAL (bila ada candle asli), nilai untuk LP, fee APR/fee yield/IL proxy.
 
 Endpoint lokal:
 
 | Endpoint | Parameter | Keterangan |
 |---|---|---|
 | `GET /` | — | dashboard HTML |
-| `GET /api/scan` | `limit` (1–100, default 40), `meteora=1` | radar discovery |
+| `GET /api/scan` | `limit` (1–100, default 40), `meteora=1`, `meme=1`, `stage=sideway\|pre-pump\|running\|late\|dead\|neutral`, `deep` (0–20, default 8), `max_age_h`, `min_liq`, `max_liq` | radar fase + filter |
 | `GET /api/review` | `pair` (wajib), `chain` (default `solana`), `horizon` (1–192, default 96 = bar 15 menit), `paths` (200–5000, default 2000), `fee_apr` (persen, opsional), `active=1` (posisi LP terbuka) | Review satu pool |
-| `GET /healthz` | — | `{"ok": true, "engine": "POOL-INTEL-5"}` |
+| `GET /healthz` | — | `{"ok": true, "engine": "POOL-INTEL-6"}` |
 
 ### 4. Deploy ke Vercel
 
@@ -305,7 +370,7 @@ Projek ini sudah terkonfigurasi untuk Vercel (Python serverless + static):
 
 | Endpoint | Parameter |
 |---|---|
-| `GET /api/scan` | `limit` (1–100, default 40), `meteora=1` |
+| `GET /api/scan` | `limit` (1–100, default 40), `meteora=1`, `meme=1`, `stage`, `deep` (0–20), `max_age_h`, `min_liq`, `max_liq` |
 | `GET /api/review` | `pair` (wajib), `chain`, `horizon` (1–192), `paths` (200–5000), `fee_apr`, `active` |
 | `GET /api/healthz` | — |
 
@@ -337,10 +402,11 @@ Tidak ada build step, tidak ada dependency eksternal, tidak ada env var yang per
 ## Testing
 
 ```bash
-python3 -m unittest          # 53 test: engine, Monte Carlo, kontrak probabilitas,
+python3 -m unittest          # 71 test: engine, Monte Carlo, kontrak probabilitas,
                              # jalur historis scanner, routing chain, satuan fee,
-                             # kontrak horizon, time-in-range, funnel scan, router API
-node test_dashboard_ui.js    # harness DOM dashboard: render radar + Review payload
+                             # kontrak horizon, time-in-range, funnel scan, router API,
+                             # radar fase (sideway/pre-pump/dead), backtest harness
+node test_dashboard_ui.js    # harness DOM dashboard: badge fase, alamat, chip filter, Review
 ```
 
 Cakupan test: ATR/entropy/bin pipeline, range memecoin selalu positif, **range selalu memuat harga**,
@@ -349,9 +415,35 @@ dan satuan persen, OHLCV parse/cascade fetch, Review jalur historis (monkeypatch
 kontrak probabilitas `p_out == p_ever`, **routing chain**, **fee APR override**,
 **payload bebas NaN/Infinity**, **kontrak horizon (requested vs used, cap 720 bar)**,
 **time-in-range dari Monte Carlo**, **urutan gate funnel scan**, **router API (400/404/200)**, **flag harga live di luar range historis**,
-dan render UI.
+**label fase radar (sideway, pre-pump, late, dead, tanpa-candle)**, **delta histori snapshot**,
+**cache OHLCV**, **walk-forward backtest tanpa lookahead**, dan render UI.
 
 ---
+
+## Perubahan `POOL-INTEL-6`
+
+Scanner tidak lagi cuma "menyaring yang ramai", tetapi menilai **fase** koin:
+
+1. **Label fase eksplisit.** `DEAD · SIDEWAY · PRE-PUMP · RUNNING · LATE · NEUTRAL`, plus
+   `stage_basis` (`ohlcv`/`snapshot`) dan `stage_confidence` — pembaca tahu dari mana labelnya.
+2. **Sideway diukur, bukan dikira.** `sideway_score` memakai kompresi ATR14/ATR50, drift,
+   volatilitas absolut (`atr_pct`), posisi dalam range, dan `vol_z`.
+3. **Pre-pump = volume mendahului harga.** `prepump_score` memakai `vol_z`, `price_lag`,
+   kedekatan ke high 24 jam, dan `buy_slope` — bukan momentum harga (itu sudah `RUNNING`).
+4. **Gate fase mencegah salah label.** `turnover 1h < 0,5%` → `DEAD` walau skor sideway tinggi;
+   `h1 ≥ 30%`/`h24 ≥ 120%` → `LATE` walau volume masih naik.
+5. **Skor radar + penalti fase.** Satu angka 0–100 untuk mengurutkan kandidat, dengan penalti
+   `DEAD 0.30` dan `LATE 0.65` supaya pool mati/telat tidak menang urutan.
+6. **Info koin lengkap di radar.** `token_address`, `pair_address`, volume m5/h1/h6/h24, txns,
+   likuiditas, harga, umur, `reasons[]`, `warnings[]`, tautan DexScreener & GMGN.
+7. **Histori tanpa API baru.** `radar_state.py` menyimpan snapshot ringkas → inflow likuiditas
+   dan delta volume antar scan; `OhlcvCache` menghemat kuota GeckoTerminal.
+8. **Deep scan berjenjang.** Snapshot dulu (murah), OHLCV hanya untuk top-N, cache 120 detik.
+9. **Dashboard fase.** Kolom FASE/RADAR/VOL ACCEL/BUY RATIO/ALAMAT, chip filter
+   (SEMUA · PRE-PUMP · SIDEWAY · FRESH <72J · METEORA · MEME), panel detail dengan
+   alasan/peringatan + tombol salin alamat.
+10. **Backtest, bukan klaim.** `backtest_radar.py` mengukur presisi/recall/lift label fase
+    secara walk-forward dengan definisi pump +100%/24 jam dan interval Wilson.
 
 ## Perubahan `POOL-INTEL-5`
 
@@ -391,7 +483,11 @@ Projek **siap dipakai untuk analisa dan screening**, dengan batas-batas berikut 
    Karena itu payload Review memuat `bin: null` + `bin_note`. Bin plan lengkap tersedia lewat
    `dlmm_cli.py` bila kamu supply `--active-bin` (dan idealnya `--active-price`) sendiri.
 2. **Kuota GeckoTerminal publik ~26 call review/menit.** Kalau kuota habis atau fetch gagal, Review otomatis fallback ke Jalur B (snapshot Merton, confidence turun ke `LOW · LIVE SNAPSHOT`). Tidak pernah ada candle sintetis — data Historical selalu `null`, bukan angka karangan.
-3. **Belum ada backtest.** Threshold, multiplier, dan fee model belum divalidasi terhadap data historis panjang. `DLMM_ENGINE.md` mewajibkan: backtest bobot/threshold, validasi fee model, dan cocokkan bin math dengan pool target **sebelum modal nyata**.
+3. **Backtest baru sebatas label fase.** `backtest_radar.py` menguji `prepump_score`/`sideway_score`
+   secara walk-forward (pump = +100% dalam 24 jam) dan mencetak presisi/recall/lift + interval Wilson.
+   Bobot radar (0.28/0.18/…) dan threshold fase **masih default desain** sampai dijalankan pada
+   200–500 pool nyata. Fee model, multiplier range, dan risiko IL **belum** divalidasi historis —
+   `DLMM_ENGINE.md` tetap mewajibkan itu sebelum modal nyata.
 4. **IL adalah proxy constant-product**, bukan perhitungan IL DLMM on-chain yang sebenarnya. Token A/B weights pada distribusi likuiditas adalah bobot inventory-side ter-normalisasi, bukan jumlah liquidity on-chain.
 5. **Probabilitas Merton (Jalur B) adalah probabilitas skenario LOW-confidence**, bukan probabilitas historis yang terestimasi. Hanya Jalur A (OHLCV asli) yang memberi kalibrasi historis, dan itu pun `MEDIUM` — bukan jaminan.
 6. **Verifikasi visual browser tidak dilakukan otomatis** — UI diuji lewat harness DOM berbasis Node, bukan browser sungguhan.
@@ -399,7 +495,16 @@ Projek **siap dipakai untuk analisa dan screening**, dengan batas-batas berikut 
    720 bar (mis. 12 jam untuk candle 1 menit). Pemotongan tidak lagi diam-diam: lihat `horizon.capped`
    dan `horizon.used_minutes`. Jumlah path Monte Carlo juga dibatasi budget komputasi
    (`paths_used` ≤ `paths_requested`).
-8. **Bobot risk score tetap belum divalidasi.** Normalisasi membuat skornya konsisten 0–100, tetapi
+8. **Fase dari snapshot hanyalah proxy.** Bila kuota GeckoTerminal habis, `sideway`/`prepump`
+   dihitung dari snapshot (`stage_basis: "snapshot"`, confidence `LOW`), sehingga tidak bisa
+   melihat kompresi ATR maupun lonjakan volume per-bar. Baris seperti ini tetap ditampilkan
+   dengan label jujur, bukan ditebak.
+9. **Deep scan dibatasi top-N.** Default hanya 8 kandidat teratas yang dicek candle-nya
+   (`deep` bisa dinaikkan sampai 20). Pool di luar itu tetap muncul dengan `has_ohlcv: false`.
+10. **Serverless = histori hilang.** `radar_state.py` menulis state ke file sementara
+    (`POOL_STATE_FILE`); di Vercel filesystem read-only/tidak persisten, jadi
+    `snapshot.samples` akan selalu 1 dan `accumulation` kembali ke nilai netral 0.5.
+11. **Bobot risk score tetap belum divalidasi.** Normalisasi membuat skornya konsisten 0–100, tetapi
    bobot 0.45/0.20/0.18/0.12/0.10 masih pilihan desain sampai backtest dilakukan.
 
 **Disclaimer:** hasil Review adalah probabilitas, bukan kepastian harga. Ini alat bantu analisa LP, bukan nasihat finansial.
@@ -408,5 +513,5 @@ Projek **siap dipakai untuk analisa dan screening**, dengan batas-batas berikut 
 
 ## Dokumen terkait
 
-- **[`FORMULA_ENGINE.md`](FORMULA_ENGINE.md)** — arsitektur formula, status tiap rumus, detail Jalur A/B, kontrak probabilitas, dan definisi engine `POOL-INTEL-5`.
+- **[`FORMULA_ENGINE.md`](FORMULA_ENGINE.md)** — arsitektur formula, status tiap rumus, detail Jalur A/B, kontrak probabilitas, dan definisi engine `POOL-INTEL-6`.
 - **[`DLMM_ENGINE.md`](DLMM_ENGINE.md)** — ringkasan engine DLMM, formula range width, aturan bin mapping, dan checklist sebelum pakai modal.

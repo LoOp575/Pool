@@ -1,4 +1,4 @@
-# Meteora DLMM LP Engine — catatan teknis (`POOL-INTEL-5`)
+# Meteora DLMM LP Engine — catatan teknis (`POOL-INTEL-6`)
 
 Pipeline: OHLCV → math → regime → adaptive range → bin → liquidity → Monte Carlo → risk → rebalance.
 

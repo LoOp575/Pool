@@ -20,12 +20,28 @@ function el(id) {
 const SCAN = {
   count: 2,
   rows: [
-    { token: 'T1', chain: 'solana', base: 'BOB', name: 'Bob Cat', quote: 'SOL', pair: 'pair1', dex: 'meteora-dlmm',
-      price: 0.001, age_h: 30, age_days: 1.25, volume_1h: 120000, volume_6h: 500000, volume_24h: 1500000,
-      buys_1h: 310, sells_1h: 180, buy_ratio_1h: 0.6324, liquidity: 80000, h1: 5.2, h6: 11, h24: 25, meteora: true },
-    { token: 'T2', chain: 'solana', base: 'MOON', name: 'No Age Moon', quote: 'SOL', pair: 'pair2', dex: 'raydium',
+    { token: 'T1', token_address: 'So11111111111111111111111111111111111111112', pair_address: 'pair1',
+      chain: 'solana', base: 'BOB', name: 'Bob Cat', quote: 'SOL', pair: 'pair1', dex: 'meteora-dlmm',
+      price: 0.001, age_h: 30, age_days: 1.25, volume_m5: 9000, volume_1h: 120000, volume_6h: 500000, volume_24h: 1500000,
+      txns_m5: 40, txns_1h: 490, txns_6h: 1800, txns_24h: 5200,
+      buys_1h: 310, sells_1h: 180, buy_ratio_1h: 0.6324, buy_ratio_m5: 0.68, liquidity: 80000, h1: 5.2, h6: 11, h24: 25,
+      meteora: true, stage: 'PRE-PUMP', stage_basis: 'ohlcv', has_ohlcv: true, candles: 200,
+      radar: 71.4, radar_raw: 71.4, sideway: 48.2, prepump: 88.4, flow_score: 70, fee_potential: 55,
+      safety: 80, accumulation: 60, liquidity_quality: 74, vol_accel: 3.2, tx_accel: 2.1, turnover: 1.5,
+      buy_slope: 0.06, meme_score: 60, fresh_score: 64,
+      reasons: ['volume 1h 3.2x rata-rata harian', 'harga belum bergerak dalam 6 bar terakhir'],
+      warnings: ['turnover ekstrem - waspada wash trading'],
+      snapshot: { samples: 2, age_minutes: 4.2, liquidity_inflow_pct: 0.12, volume_delta_pct: 0.3, price_delta_pct: 0.01 },
+      features: { compression: 0.62, drift: 0.14, range_pos: 0.48, vol_z: 2.4, atr_pct: 0.011 },
+      url: 'https://dexscreener.com/solana/pair1', gmgn_url: 'https://gmgn.ai/sol/token/T1' },
+    { token: 'T2', token_address: 'MoonTokenAddressWithoutAge1234567890abcd', pair_address: 'pair2',
+      chain: 'solana', base: 'MOON', name: 'No Age Moon', quote: 'SOL', pair: 'pair2', dex: 'raydium',
       price: 0.00002, age_h: null, age_days: null, volume_1h: 40000, volume_6h: 90000, volume_24h: 300000,
-      buys_1h: 120, sells_1h: 90, buy_ratio_1h: 0.5714, liquidity: 25000, h1: -3.1, h6: 8, h24: 40, meteora: false },
+      buys_1h: 120, sells_1h: 90, buy_ratio_1h: 0.5714, liquidity: 25000, h1: -3.1, h6: 8, h24: 40,
+      meteora: false, stage: 'SIDEWAY', stage_basis: 'snapshot', has_ohlcv: false, candles: 0,
+      radar: 58.1, radar_raw: 58.1, sideway: 61.5, prepump: 40.2, vol_accel: 0.9, meme_score: 20,
+      reasons: ['harga belum bergerak dalam 6 bar terakhir'], warnings: ['candle historis belum tersedia - fase dibaca dari snapshot'],
+      snapshot: { samples: 1, age_minutes: 0, liquidity_inflow_pct: null } },
   ],
   funnel: { discovered: 10, discovery: { pairs: 10, chains: { solana: 10 }, errors: [] } },
   discovery_status: 'OK',
@@ -98,6 +114,22 @@ const assert = (cond, msg) => { if (!cond) { console.error('FAIL: ' + msg); proc
   assert(elements.selected.innerHTML.includes('MOON'), 'row with null age_days selected without crash');
   assert(elements.selected.innerHTML.includes('AGE ?'), 'unknown age rendered safely');
   assert(!String(elements.status.textContent).startsWith('error'), 'no render error');
+  sandbox.selectPool(0);
+  assert(elements.selected.innerHTML.includes('BOB'), 'baris pertama bisa dipilih ulang');
+  assert(elements.rows.innerHTML.includes('PRE-PUMP') && elements.rows.innerHTML.includes('SIDEWAY'), 'fase per baris tampil sebagai badge');
+  assert(elements.rows.innerHTML.includes('So11') && elements.rows.innerHTML.includes('1112'), 'alamat token dipotong di tabel');
+  assert(elements.rows.innerHTML.includes('3.2x') || elements.rows.innerHTML.includes('3.2x/hari'), 'volume accel tampil di tabel');
+  assert(elements.selected.innerHTML.includes('So11111111111111111111111111111111111111112'), 'alamat token lengkap di panel detail');
+  assert(elements.selected.innerHTML.includes('OHLCV 200'), 'badge OHLCV menampilkan jumlah candle');
+  assert(elements.selected.innerHTML.includes('volume 1h 3.2x'), 'alasan scanner tampil di panel detail');
+  assert(elements.selected.innerHTML.includes('waspada wash trading'), 'peringatan tampil di panel detail');
+  assert(elements.selected.innerHTML.includes('RADAR 71.4'), 'skor radar tampil di panel detail');
+  sandbox.setFilter('pre-pump');
+  assert(elements.rows.innerHTML.includes('BOB') && !elements.rows.innerHTML.includes('MOON'), 'chip PRE-PUMP hanya menyisakan fase pre-pump');
+  sandbox.setFilter('sideway');
+  assert(elements.rows.innerHTML.includes('MOON') && !elements.rows.innerHTML.includes('BOB'), 'chip SIDEWAY hanya menyisakan fase sideway');
+  sandbox.setFilter('all');
+  assert(elements.rows.innerHTML.includes('BOB') && elements.rows.innerHTML.includes('MOON'), 'chip SEMUA mengembalikan semua baris');
 
   await sandbox.review('pair1', 'BOB / SOL', 'solana');
   assert(String(sandbox.lastUrl).includes('chain=solana'), 'review URL carries the chain of the selected row');

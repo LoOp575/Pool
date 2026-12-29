@@ -1,4 +1,7 @@
 import inspect
+import json
+import math
+import random
 import shutil
 import subprocess
 import tempfile
@@ -6,6 +9,7 @@ import time
 import unittest
 from pathlib import Path
 
+import backtest_radar
 import scanner
 from dlmm_lp_engine import Candle
 from scanner import (
@@ -594,7 +598,7 @@ class TestScanFunnelGates(unittest.TestCase):
         orig = scanner.fetch_dexscreener_pairs
         scanner.fetch_dexscreener_pairs = lambda: (pairs, diag)
         try:
-            return scanner.scan(50)
+            return scanner.scan(50, deep=0)
         finally:
             scanner.fetch_dexscreener_pairs = orig
 
@@ -629,7 +633,7 @@ class TestScanFunnelGates(unittest.TestCase):
         orig = scanner.fetch_dexscreener_pairs
         scanner.fetch_dexscreener_pairs = lambda: (pairs, diag)
         try:
-            only = scanner.scan(50, True)
+            only = scanner.scan(50, True, deep=0)
         finally:
             scanner.fetch_dexscreener_pairs = orig
         self.assertEqual(only["count"], 1)
@@ -652,7 +656,7 @@ class TestApiRouter(unittest.TestCase):
     def test_health_is_200_and_versioned(self):
         status, payload = server.dispatch("/api/healthz", "")
         self.assertEqual(status, 200)
-        self.assertEqual(payload["engine"], "POOL-INTEL-5")
+        self.assertEqual(payload["engine"], "POOL-INTEL-6")
 
     def test_handle_encodes_strict_json(self):
         status, body = server.handle("/api/review", "")
@@ -663,7 +667,7 @@ class TestApiRouter(unittest.TestCase):
         orig = scanner.fetch_dexscreener_pairs
         scanner.fetch_dexscreener_pairs = lambda: ([], {"pairs": 0, "chains": {}, "errors": []})
         try:
-            status, payload = server.dispatch("/api/scan", "limit=5")
+            status, payload = server.dispatch("/api/scan", "limit=5&deep=0")
         finally:
             scanner.fetch_dexscreener_pairs = orig
         self.assertEqual(status, 200)
@@ -695,3 +699,302 @@ class TestLivePriceVsHistoricalRange(unittest.TestCase):
         out = self._run(candles_close)
         self.assertTrue(out["range"]["contains_current_price"])
         self.assertFalse(any("keluar dari range historis" in n for n in out["risk"]["notes"]))
+
+
+# --- POOL-INTEL-6: radar fase (sideway / pre-pump) ---------------------------
+
+def _radar_candle(index, price, volume, step=900, base_ts=1_700_000_000):
+    return Candle(base_ts + index * step, price * 0.998, price * 1.004,
+                  price * 0.996, price, volume)
+
+
+def _coiling_candles(n=200, base=1.0):
+    """Volatilitas mengkerut tajam di 30 bar terakhir + harga di tengah range."""
+    out = []
+    for i in range(n):
+        amp = 0.05 if i < n - 30 else 0.004
+        out.append(_radar_candle(i, base + amp * math.sin(i / 1.9),
+                                 9000 if i < n - 40 else 6000))
+    return out
+
+
+def _ignition_candles(n=200, base=1.0, seed=7):
+    """Harga kalem, volume 5 bar terakhir meledak 5x (ignition)."""
+    rnd = random.Random(seed)
+    out, price = [], base
+    for i in range(n):
+        price *= 1 + rnd.gauss(0, 0.0025)
+        vol = 6000 * (1 - 0.5 * i / n) + 300 * rnd.random()
+        if i >= n - 6:
+            vol *= 5.0
+        out.append(_radar_candle(i, price, max(vol, 100)))
+    return out
+
+
+def _trending_candles(n=200, base=1.0):
+    out, price = [], base
+    for i in range(n):
+        price *= 1.011
+        out.append(_radar_candle(i, price, 8000))
+    return out
+
+
+class TestRadarPhaseDetection(unittest.TestCase):
+    """Radar harus mengenali sideway, pre-pump, dan menolak yang sudah telat."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self._orig = (scanner.fetch_dexscreener_pairs, scanner.fetch_ohlcv,
+                      scanner._STATE_STORE, scanner._OHLCV_CACHE)
+        scanner._STATE_STORE = scanner.SnapshotStore(path=self.tmp / "state.json")
+        scanner._OHLCV_CACHE = scanner.OhlcvCache()
+
+    def tearDown(self):
+        (scanner.fetch_dexscreener_pairs, scanner.fetch_ohlcv,
+         scanner._STATE_STORE, scanner._OHLCV_CACHE) = self._orig
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _pair(self, addr, symbol, h1=1.0, h6=2.5, h24=6.0, liq=120_000,
+              v1=30_000, v24=400_000, buys=300, sells=250, age_h=30,
+              dex="meteora-dlmm", chain="solana"):
+        return {
+            "chainId": chain, "dexId": dex, "pairAddress": addr,
+            "baseToken": {"address": symbol + "_TOKEN", "symbol": symbol,
+                          "name": symbol + " coin"},
+            "quoteToken": {"symbol": "SOL"}, "priceUsd": "1.0",
+            "priceChange": {"m5": 0.4, "h1": h1, "h6": h6, "h24": h24},
+            "volume": {"m5": v1 / 12, "h1": v1, "h6": v1 * 3, "h24": v24},
+            "txns": {"m5": {"buys": max(buys // 12, 1), "sells": max(sells // 12, 1)},
+                     "h1": {"buys": buys, "sells": sells},
+                     "h6": {"buys": buys * 4, "sells": sells * 4},
+                     "h24": {"buys": buys * 16, "sells": sells * 16}},
+            "liquidity": {"usd": liq},
+            "pairCreatedAt": (time.time() - age_h * 3600) * 1000,
+            "url": "https://dexscreener.com/solana/" + addr,
+        }
+
+    def _install(self, pairs, candles):
+        diag = {"source": "Tool-Trade", "pairs": len(pairs),
+                "chains": {"solana": len(pairs)}, "errors": []}
+        scanner.fetch_dexscreener_pairs = lambda: (pairs, diag)
+        calls = {"n": 0}
+
+        def fake_ohlcv(chain, addr, token=None):
+            calls["n"] += 1
+            series = candles.get(addr, [])
+            return series, {"source": "GeckoTerminal", "network": chain, "pool": addr,
+                            "aggregate": 15, "candles": len(series), "error": None}
+
+        scanner.fetch_ohlcv = fake_ohlcv
+        return calls
+
+    def test_sideway_pool_is_labelled_sideway(self):
+        pairs = [self._pair("SIDE", "SIDE")]
+        self._install(pairs, {"SIDE": _coiling_candles()})
+        out = scan(limit=10, deep=5)
+        row = out["rows"][0]
+        self.assertEqual(row["stage"], "SIDEWAY")
+        self.assertGreaterEqual(row["sideway"], 70.0)
+        self.assertTrue(row["has_ohlcv"])
+        self.assertEqual(row["stage_basis"], "ohlcv")
+        self.assertEqual(row["stage_confidence"], "MEDIUM")
+        self.assertTrue(any("ATR mengkerut" in r or "belum bergerak" in r for r in row["reasons"]))
+
+    def test_volume_spike_before_price_is_pre_pump(self):
+        pairs = [self._pair("PREP", "PREP", v1=90_000, buys=420, sells=180)]
+        self._install(pairs, {"PREP": _ignition_candles()})
+        row = scan(limit=10, deep=5)["rows"][0]
+        self.assertEqual(row["stage"], "PRE-PUMP")
+        self.assertGreaterEqual(row["prepump"], 80.0)
+        self.assertGreater(row["prepump"], row["sideway"])
+        self.assertTrue(any("lonjakan volume" in r for r in row["reasons"]))
+
+    def test_trending_pool_is_running_or_late_not_sideway(self):
+        pairs = [self._pair("TREND", "TREND", h1=14, h6=25, h24=50)]
+        self._install(pairs, {"TREND": _trending_candles()})
+        row = scan(limit=10, deep=5)["rows"][0]
+        self.assertIn(row["stage"], {"RUNNING", "LATE"})
+        self.assertLess(row["sideway"], 55.0)
+
+    def test_late_pool_still_late_with_candles(self):
+        pairs = [self._pair("LATE", "LATE", h1=55, h6=90, h24=160)]
+        self._install(pairs, {"LATE": _trending_candles()})
+        row = scan(limit=10, deep=5)["rows"][0]
+        self.assertEqual(row["stage"], "LATE")
+        self.assertLess(row["radar"], row["radar_raw"])  # kena penalti fase
+        self.assertTrue(any("terlambat" in w for w in row["warnings"]))
+
+    def test_dead_pool_is_penalised(self):
+        pairs = [self._pair("DEAD", "DEAD", h1=0.1, h6=0.2, h24=0.5,
+                            v1=50, v24=600, buys=3, sells=3, liq=120_000)]
+        self._install(pairs, {"DEAD": _coiling_candles()})
+        row = scan(limit=10, deep=5)["rows"][0]
+        self.assertEqual(row["stage"], "DEAD")
+        self.assertLess(row["radar"], row["radar_raw"] * 0.5)
+
+    def test_without_ohlcv_row_stays_honest(self):
+        pairs = [self._pair("PLAIN", "PLAIN")]
+        self._install(pairs, {})
+        row = scan(limit=10, deep=5)["rows"][0]
+        self.assertFalse(row["has_ohlcv"])
+        self.assertEqual(row["stage_basis"], "snapshot")
+        self.assertEqual(row["stage_confidence"], "LOW")
+        self.assertEqual(row["candles"], 0)
+        self.assertTrue(any("candle historis" in w for w in row["warnings"]))
+
+    def test_row_contract_has_addresses_and_scores(self):
+        pairs = [self._pair("PREP", "PREP")]
+        self._install(pairs, {"PREP": _ignition_candles()})
+        row = scan(limit=5, deep=5)["rows"][0]
+        for key in ("token_address", "pair_address", "chain", "dex", "base",
+                    "name", "url", "volume_m5", "volume_1h", "volume_6h", "volume_24h",
+                    "txns_m5", "txns_1h", "txns_6h", "txns_24h",
+                    "liquidity", "age_h", "meme_score", "fresh_score", "sideway",
+                    "prepump", "flow_score", "fee_potential", "liquidity_quality",
+                    "safety", "accumulation", "radar", "stage", "reasons", "warnings",
+                    "features", "snapshot", "history_available", "data_confidence"):
+            self.assertIn(key, row, key)
+        self.assertEqual(row["token_address"], "PREP_TOKEN")
+        self.assertEqual(row["pair_address"], "PREP")
+        self.assertEqual(row["chain"], "solana")
+        self.assertEqual(row["data_confidence"], "OHLCV")
+        self.assertGreaterEqual(row["radar"], 0)
+        self.assertLessEqual(row["radar"], 100)
+        self.assertLessEqual(len(row["reasons"]), 5)
+        json.dumps(row, allow_nan=False)  # tidak boleh ada NaN/Infinity
+
+    def test_stage_filter_and_fresh_filter(self):
+        pairs = [
+            self._pair("SIDE", "SIDE", age_h=10),
+            self._pair("PREP", "PREP", v1=90_000, buys=420, sells=180, age_h=200),
+        ]
+        self._install(pairs, {"SIDE": _coiling_candles(), "PREP": _ignition_candles()})
+        side = scan(limit=10, deep=5, stage="sideway")
+        self.assertEqual([r["pair"] for r in side["rows"]], ["SIDE"])
+        pre = scan(limit=10, deep=5, stage="pre-pump")
+        self.assertEqual([r["pair"] for r in pre["rows"]], ["PREP"])
+        fresh = scan(limit=10, deep=5, max_age_h=24)
+        self.assertEqual([r["pair"] for r in fresh["rows"]], ["SIDE"])
+        liq = scan(limit=10, deep=5, min_liq=1_000_000)
+        self.assertEqual(liq["count"], 0)
+        self.assertEqual(scan(limit=10, deep=5, stage="nonsense")["count"], 0)
+
+    def test_meme_filter_keeps_pumpfun_only(self):
+        pairs = [
+            self._pair("MEME", "BOB", dex="pumpfun", liq=60_000, v1=40_000,
+                       buys=400, sells=150, age_h=20),
+            self._pair("DULL", "USDC", dex="raydium", liq=800_000, v1=20_000,
+                       buys=50, sells=50, age_h=500),
+        ]
+        self._install(pairs, {})
+        all_rows = scan(limit=10, deep=0)
+        meme_rows = scan(limit=10, deep=0, meme=1)
+        self.assertEqual(all_rows["count"], 2)
+        self.assertEqual([r["pair"] for r in meme_rows["rows"]], ["MEME"])
+        self.assertGreaterEqual(meme_rows["rows"][0]["meme_score"], 35)
+
+    def test_snapshot_delta_tracks_liquidity_inflow(self):
+        pairs = [self._pair("SIDE", "SIDE")]
+        self._install(pairs, {})
+        first = scan(limit=5, deep=0)["rows"][0]
+        self.assertEqual(first["snapshot"]["samples"], 1)
+        self.assertIsNone(first["snapshot"]["liquidity_inflow_pct"])
+
+        pairs = [self._pair("SIDE", "SIDE", liq=150_000)]  # +25% likuiditas
+        self._install(pairs, {})
+        second = scan(limit=5, deep=0)["rows"][0]
+        self.assertEqual(second["snapshot"]["samples"], 2)
+        self.assertAlmostEqual(second["snapshot"]["liquidity_inflow_pct"], 0.25, places=4)
+        self.assertTrue(any("likuiditas masuk" in r for r in second["reasons"]))
+
+    def test_ohlcv_cache_avoids_second_fetch(self):
+        pairs = [self._pair("SIDE", "SIDE")]
+        calls = self._install(pairs, {"SIDE": _coiling_candles()})
+        scan(limit=5, deep=5)
+        self.assertEqual(calls["n"], 1)
+        scan(limit=5, deep=5)
+        self.assertEqual(calls["n"], 1)  # cache hit, tidak memanggil API lagi
+
+    def test_api_passes_radar_filters(self):
+        pairs = [self._pair("SIDE", "SIDE")]
+        self._install(pairs, {"SIDE": _coiling_candles()})
+        status, payload = server.dispatch("/api/scan", "limit=5&deep=5&stage=sideway")
+        self.assertEqual(status, 200)
+        self.assertEqual([r["pair"] for r in payload["rows"]], ["SIDE"])
+        self.assertEqual(payload["filters"]["stage"], "SIDEWAY")
+        self.assertEqual(server.dispatch("/api/scan", "deep=abc")[0], 400)
+        self.assertEqual(server.dispatch("/api/scan", "min_liq=oops")[0], 400)
+
+
+class TestBacktestRadarHarness(unittest.TestCase):
+    """Harness backtest harus jujur: walk-forward, tanpa data masa depan."""
+
+    def test_synthetic_run_reports_precision_and_lift(self):
+        series = backtest_radar.synthetic_series(n_pools=12, bars=360, seed=3)
+        result = backtest_radar.run(series, step=4)
+        self.assertGreater(result["posts"], 100)
+        self.assertGreater(result["pumps"], 0)
+        self.assertAlmostEqual(
+            result["base_rate"], result["pumps"] / result["posts"], places=4)
+        best = result["best"]
+        self.assertIsNotNone(best)
+        self.assertEqual(result["definition"],
+                         "pump = max(high) 96 bar ke depan >= +100%")
+        high = [s for s in result["sweep"] if s["threshold"] >= 65][0]
+        self.assertGreater(high["lift"], 1.0)  # minimal lebih baik dari tebak acak
+        json.dumps(result, allow_nan=False)
+
+    def test_score_never_uses_future_candles(self):
+        candles = _coiling_candles(160)
+        base = backtest_radar.score_at(candles, 120)
+        pumped = candles[:121] + [
+            Candle(c.timestamp, c.open, c.high * 5, c.low, c.close * 5, c.volume * 20)
+            for c in candles[121:]
+        ]
+        self.assertEqual(base, backtest_radar.score_at(pumped, 120))
+        self.assertTrue(backtest_radar.forward_pump(pumped, 120, 24))
+
+    def test_forward_pump_uses_high_and_respects_horizon(self):
+        flat = [_radar_candle(i, 1.0, 1000) for i in range(60)]
+        self.assertFalse(backtest_radar.forward_pump(flat, 10, 48))
+        spiked = list(flat)
+        spiked[40] = Candle(1, 1.0, 2.2, 1.0, 1.0, 1000)  # +120% di bar 40
+        self.assertTrue(backtest_radar.forward_pump(spiked, 10, 48))
+        self.assertFalse(backtest_radar.forward_pump(spiked, 10, 5))  # di luar horizon
+        self.assertFalse(backtest_radar.forward_pump(spiked, 45, 48))  # tidak ada masa depan
+
+    def test_wilson_interval_is_bounded(self):
+        self.assertEqual(backtest_radar.wilson_interval(0, 0), None)
+        lo, hi = backtest_radar.wilson_interval(1, 10)
+        self.assertLess(lo, 0.1)
+        self.assertGreater(hi, 0.1)
+        self.assertGreaterEqual(lo, 0.0)
+        self.assertLessEqual(hi, 1.0)
+
+    def test_pool_file_roundtrip(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            series = backtest_radar.synthetic_series(n_pools=3, bars=120, seed=5)
+            path = tmp / "pools.json"
+            self.assertEqual(backtest_radar.save_pools(path, series), 3)
+            loaded = backtest_radar.load_pools(path)
+            self.assertEqual(len(loaded), 3)
+            self.assertEqual(len(loaded[0]["candles"]), 120)
+            self.assertAlmostEqual(loaded[0]["candles"][-1].close,
+                                   series[0]["candles"][-1].close, places=12)
+            result = backtest_radar.run(loaded, step=8)
+            self.assertIn("sweep", result)
+            json.dumps(result, allow_nan=False)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_short_series_is_skipped_not_crashed(self):
+        series = [{"label": "SHORT", "candles": _radar_candle_series(10)}]
+        result = backtest_radar.run(series)
+        self.assertEqual(result["posts"], 0)
+        self.assertIsNone(result["best"])
+        self.assertTrue(any("dilewati" in n for n in result["notes"]))
+
+
+def _radar_candle_series(n):
+    return [Candle(1_700_000_000 + i * 900, 1.0, 1.01, 0.99, 1.0, 1000) for i in range(n)]

@@ -1,4 +1,4 @@
-# Pool Intelligence Formula Engine — `POOL-INTEL-5`
+# Pool Intelligence Formula Engine — `POOL-INTEL-6`
 
 Dokumen ini menjelaskan **rumus yang benar-benar ada di kode**, bukan rencana. Setiap bagian
 menyebut file/fungsi pelaksananya dan status integrasinya.
@@ -14,6 +14,10 @@ Status yang dipakai:
 ## 1. Alur
 
 ```
+DexScreener snapshot ──► flow_metrics ──► sideway/prepump (proxy) ──┐
+                                                                   ├──► stage ──► radar
+OHLCV top-N (GeckoTerminal) ──► candle_features ──► sideway/prepump ┘   (§13)
+
 OHLCV asli (GeckoTerminal) ──► math_engine ──► classify_regime ──► range_engine ──┐
                                     │                                            │
                                     └──► bootstrap_monte_carlo (moving-block) ─────┤
@@ -249,7 +253,145 @@ Payload `horizon` memuat `requested_minutes`, `used_minutes`, `bar_minutes`, `ba
 
 ---
 
-## 12. Yang dihapus / tidak dipakai
+## 12. Radar fase (`scanner.py`) — WIRED (POOL-INTEL-6)
+
+Radar menjawab pertanyaan berbeda dari Review: **pool ini sedang di fase apa?**
+Dua fase yang dicari: `SIDEWAY` (akumulasi, target fee) dan `PRE-PUMP` (ignition, target utama).
+
+### 12a. Fitur aliran dari snapshot (`flow_metrics`)
+
+```
+vol_accel  = volume_1h / max(volume_24h/24, ε)
+tx_accel   = txns_1h   / max(txns_24h/24, ε)
+turnover   = volume_1h / max(liquidity, 1)
+buy_slope  = buy_ratio_m5 − buy_ratio_h6        (fallback: buy_ratio_h1 − buy_ratio_h6)
+```
+
+`turnover` dipakai ganda: sebagai `fee_potential` (semakin sering uang berputar, semakin banyak fee)
+dan sebagai detektor wash trading (`turnover > 10` → peringatan, skor safety turun).
+
+Delta antar scan (dari `radar_state.py`):
+
+```
+liquidity_inflow_pct = (liq_now − liq_prev) / liq_prev
+accumulation         = 0.65·clamp(inflow/0.15) + 0.35·(1 − clamp((|h1|+|h6|)/40))
+```
+
+Likuiditas masuk saat harga diam = akumulasi. Tanpa histori (scan pertama, atau serverless),
+`accumulation = 0.5` (netral) dan `snapshot.liquidity_inflow_pct = null` — bukan 0 yang menyamar
+sebagai "tidak ada inflow".
+
+### 12b. Fitur candle (`candle_features`)
+
+Butuh ≥ 30 candle (idealnya ≥ 150 agar ATR50 stabil):
+
+```
+atr_short   = ATR14(30 bar terakhir)        atr_long = ATR50(semua bar)
+compression = atr_short / atr_long          (< 0.75 = mengkerut)
+drift       = |close[-1] − close[-n]| / Σ|Δclose|        (n = 48, < 0.25 = bolak-balik)
+range_pos   = (close − min(low))/(max(high) − min(low))  (n = 48)
+vol_z       = (mean(vol 5 bar) − mean(vol baseline)) / max(stdev, 5%·mean)
+vol_dryup   = mean(vol 20 bar) / mean(baseline)          (> 1 = volume naik)
+ret_6       = close[-1]/close[-7] − 1
+breakout    = close / max(high 24 jam)
+```
+
+**Lantai dispersi 5%** pada `vol_z` penting: baseline volume yang hampir konstan punya stdev ~0,
+sehingga tanpa lantai z-score bisa mencapai ratusan sigma hanya karena pembaginya kecil.
+Nilai akhir tetap di-clamp ke ±10.
+
+### 12c. Skor fase
+
+```
+sideway = 100 × (0.30·(1−comp_norm) + 0.25·(1−chop_norm) + 0.20·calm + 0.15·center + 0.10·quiet)
+  comp_norm  = clamp((compression − 0.5)/0.6)      chop_norm = clamp(drift/0.6)
+  calm       = 1 − clamp(atr_pct/0.06)             center    = 1 − |range_pos − 0.5|·2
+  quiet      = 1 − clamp(vol_z/3)
+
+prepump = 100 × (0.40·thrust + 0.25·lag + 0.15·spring + 0.20·buy)
+  thrust = clamp(vol_z/3)      lag    = 1 − clamp(|ret_6|/0.15)
+  spring = clamp(breakout)     buy    = clamp(0.5 + 2·buy_slope)
+```
+
+Perhatikan: `prepump` **tidak** memakai momentum harga. Kalau harga sudah naik, itu `RUNNING`,
+bukan pre-pump. `lag` justru menghukum harga yang sudah bergerak.
+
+### 12d. Label fase (urutan gate, bukan skor)
+
+```
+DEAD     : liq ≤ 0 atau volume_24h ≤ 0 atau turnover_1h ≤ 0.005 atau (tx24 < 5 dan v24 < 1000)
+LATE     : h1 ≥ 30% atau h24 ≥ 120%
+RUNNING  : h1 ≥ 10% atau h24 ≥ 30%
+NEUTRAL  : turnover_1h < 0.02   (range mati: fee tidak terkumpul)
+PRE-PUMP : prepump ≥ 60 (OHLCV) / 55 (snapshot)  dan prepump ≥ sideway
+SIDEWAY  : sideway  ≥ 55 (OHLCV) / 50 (snapshot)
+NEUTRAL  : sisanya
+```
+
+Ambang lebih rendah di jalur snapshot karena proxy-nya lebih tumpul — dan
+`stage_basis`/`stage_confidence` selalu ikut di payload supaya pembaca tahu bedanya.
+
+### 12e. Skor radar
+
+```
+radar_raw = 100 × (0.28·max(sideway,prepump)/100 + 0.18·fee_potential + 0.14·flow
+                 + 0.12·liquidity_quality + 0.10·meme/100 + 0.10·safety + 0.08·accumulation)
+
+fee_potential     = log1p(turnover) / log1p(20)
+liquidity_quality = log1p(liq) / log1p(2_000_000)
+flow              = 0.45·log1p(vol_accel)/log1p(3) + 0.25·log1p(tx_accel)/log1p(3) + 0.30·buy_ratio_1h
+safety            = 1 − 0.45·late − 0.35·wild − 0.20·wash
+radar             = radar_raw × penalti(stage)
+```
+
+| stage | penalti |
+|---|---|
+| `DEAD` | 0.30 |
+| `LATE` | 0.65 |
+| `NEUTRAL` | 0.85 |
+| `RUNNING` | 0.95 |
+| `SIDEWAY`, `PRE-PUMP` | 1.00 |
+
+Penalti ini bukan hiasan: tanpa itu pool mati dengan skor komponen tinggi (sideway dari harga
+datar + meme tinggi) bisa mengalahkan kandidat sehat. `radar_raw` tetap dikirim agar efek
+penalti bisa diaudit.
+
+---
+
+## 13. Backtest radar (`backtest_radar.py`) — TOOL
+
+Definisi pump (dipilih user): **`max(high)` 24 jam (96 bar 15 menit) ke depan ≥ +100%** dari
+`close` saat sinyal.
+
+Aturan anti-bocor:
+
+- Skor di bar `i` hanya memakai candle `[:i+1]` (jendela 240 bar terakhir) — tidak ada data masa depan.
+- Label memakai candle `(i, i+96]` saja.
+- Bar yang tidak punya 96 bar ke depan tidak diuji.
+- `--step N` (default 4) mengevaluasi tiap N bar; `--step 1` untuk evaluasi penuh.
+
+Metrik per threshold:
+
+```
+signals   = jumlah bar dengan skor ≥ threshold
+precision = hit / signals                       (probabilitas empiris sinyal berujung pump)
+recall    = hit / pumps
+f1        = harmonic mean
+lift      = precision / base_rate               (base_rate = pumps / posts)
+CI95      = interval Wilson dari precision
+```
+
+Cara membacanya: **lift** yang penting, bukan precision mentah. Kalau base rate 3% dan precision
+di threshold 65 = 12%, itu lift 4x — berguna. Kalau precision 12% dengan base rate 12%, itu tidak
+berguna sama sekali. Skrip ini juga menolak mengklaim saat sampel kecil: `notes` akan menyebut
+jumlah event pump yang terlalu sedikit.
+
+Status: harness **WIRED sebagai tool**, bobot & threshold di §12 **masih default desain**.
+Kalibrasi resmi menunggu 200–500 pool nyata (lihat README bagian Keterbatasan).
+
+---
+
+## 14. Yang dihapus / tidak dipakai
 
 | Item | Alasan |
 |---|---|
