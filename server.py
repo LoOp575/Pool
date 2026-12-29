@@ -17,8 +17,9 @@ from urllib.parse import parse_qs
 
 from scanner import NotFound, json_safe, review_pair, scan
 
-ENGINE_VERSION = "POOL-INTEL-5"
+ENGINE_VERSION = "POOL-INTEL-6"
 DEFAULT_SCAN_LIMIT = 40
+DEFAULT_DEEP_SCAN = 8
 DEFAULT_HORIZON = 96
 DEFAULT_PATHS = 2000
 
@@ -50,6 +51,18 @@ def _float_param(params, key, default=0.0, low=0.0):
     return max(low, value)
 
 
+def _opt_float(params, key, low=0.0, high=1e12):
+    """Parameter float opsional: kosong -> None (tanpa filter)."""
+    raw = _first(params, key)
+    if raw in (None, ""):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} harus angka")
+    return max(low, min(high, value))
+
+
 def _flag(params, key):
     return str(_first(params, key, "0")).strip().lower() in {"1", "true", "yes", "on"}
 
@@ -64,10 +77,24 @@ def dispatch(path, query=""):
     if path == "/api/scan":
         try:
             limit = _int_param(params, "limit", DEFAULT_SCAN_LIMIT, 1, 100)
+            deep = _int_param(params, "deep", DEFAULT_DEEP_SCAN, 0, 20)
+            max_age_h = _opt_float(params, "max_age_h", 0.0, 24 * 365)
+            min_liq = _opt_float(params, "min_liq", 0.0, 1e9)
+            max_liq = _opt_float(params, "max_liq", 0.0, 1e9)
         except ValueError as exc:
             return 400, {"error": str(exc)}
+        stage = str(_first(params, "stage", "") or "").strip() or None
         try:
-            return 200, scan(limit, _flag(params, "meteora"))
+            return 200, scan(
+                limit,
+                _flag(params, "meteora"),
+                meme=_flag(params, "meme"),
+                stage=stage,
+                deep=deep,
+                max_age_h=max_age_h,
+                min_liq=min_liq,
+                max_liq=max_liq,
+            )
         except Exception as exc:  # sumber data eksternal
             return 502, {"error": "scan gagal", "detail": str(exc)[:200]}
 

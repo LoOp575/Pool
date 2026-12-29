@@ -37,6 +37,18 @@ hr{border-color:var(--line)!important}
 @media(max-width:1050px){.kpis{grid-template-columns:repeat(3,1fr)}.main,.bottom,.review-shell{grid-template-columns:1fr}.review-shell{min-height:auto}}
 @media(max-width:650px){.kpis{grid-template-columns:repeat(2,1fr)}.top{padding:0 10px}.wrap{padding:7px}.card{padding:8px}.toolbar{overflow:auto}}
 
+.chips{display:flex;gap:5px;flex-wrap:wrap;padding:8px 12px;border-bottom:1px solid var(--line)}
+.chip{background:#0d141b;border:1px solid var(--line);border-radius:14px;padding:4px 9px;font-size:9px;font-weight:800;letter-spacing:.4px;color:var(--muted)}
+.chip.active{background:#12281f;border-color:#2f6b52;color:var(--green)}
+.pill.stage{font-weight:800;letter-spacing:.4px}
+.pill.muted{color:var(--muted);border-color:#26343e}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:9px;color:var(--muted)}
+.sel-head{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:flex-start}
+.sel-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(104px,1fr));gap:7px;margin-top:10px}
+.mini{background:#0f171e;border:1px solid #18242d;border-radius:7px;padding:8px}
+.mini .value{font-size:16px;margin-top:2px}
+.sel-cols{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
+.sel-cols .empty{padding:6px}
 .simple-head{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:18px 0 12px}.eyebrow{font-size:9px;letter-spacing:1.4px;color:var(--green);font-weight:800}.simple-head h1{margin:3px 0;font-size:24px;letter-spacing:-.5px}.simple-toolbar{margin-bottom:8px}.simple-kpis{grid-template-columns:repeat(3,1fr)}.simple-toolbar .primary,.primary{background:#46d89a;color:#06100c;border-color:#46d89a;font-weight:800}.scanner-card{padding:0;overflow:hidden}.scanner-card>.section-title{padding:11px 12px 0}.scanner-meta{padding:7px 12px;color:var(--muted);font-size:10px;border-bottom:1px solid var(--line)}.table-wrap{overflow:auto;max-height:52vh}.table-wrap table{min-width:760px}.table-wrap tr.pick:hover td{background:#101a22}.selected-card{margin-top:8px}.selected-card #selected{display:grid;grid-template-columns:1.5fr repeat(5,1fr);gap:8px;align-items:center}.selected-card .pulse-row{border:0;padding:0;display:block}.selected-card .pulse-row span{display:block;color:var(--muted);font-size:9px;text-transform:uppercase}.selected-card .pulse-row b{display:block;margin-top:3px}.selected-card .token{font-size:18px}.selected-card #reviewBtn{margin-top:12px}@media(max-width:800px){.simple-head{align-items:flex-start}.simple-head h1{font-size:20px}.simple-kpis{grid-template-columns:1fr 1fr 1fr}.selected-card #selected{grid-template-columns:1fr 1fr}.selected-card #selected .token{grid-column:1/-1}}
 </style>
 </head>
@@ -58,28 +70,36 @@ hr{border-color:var(--line)!important}
 
   <div class="toolbar simple-toolbar">
     <button class="primary" onclick="load()">SCAN</button>
+    <span class="muted small" id="engineTag"></span>
+    <span class="right muted small">DexScreener flow + GeckoTerminal OHLCV</span>
   </div>
 
   <div class="grid kpis simple-kpis">
-    <div class="card"><div class="label">TARGETS</div><div class="value" id="kOpp">—</div><div class="sub">passed scanner</div></div>
-    <div class="card"><div class="label">AVG VOL 1H</div><div class="value" id="kScore">—</div><div class="sub">DexScreener</div></div>
-    <div class="card"><div class="label">CHAINS</div><div class="value" id="kPools">—</div><div class="sub">discovered pairs</div></div>
+    <div class="card"><div class="label">KANDIDAT</div><div class="value" id="kOpp">—</div><div class="sub">lolos radar</div></div>
+    <div class="card"><div class="label">PRE-PUMP</div><div class="value green" id="kPre">—</div><div class="sub">volume mendahului harga</div></div>
+    <div class="card"><div class="label">SIDEWAY</div><div class="value cyan" id="kSide">—</div><div class="sub">range rapat · fee sehat</div></div>
   </div>
 
   <div class="card scanner-card">
-    <div class="section-title">TARGETS</div>
+    <div class="section-title">RADAR FASE</div>
     <div class="scanner-meta" id="funnel">READY TO SCAN</div>
+    <div class="chips" id="chips"></div>
     <div class="table-wrap">
       <table><thead><tr>
-        <th>TOKEN</th><th>CHAIN / DEX</th><th>AGE</th><th>VOL 1H</th><th>BUY</th><th>SELL</th><th>LIQUIDITY</th>
+        <th>TOKEN / ALAMAT</th><th>FASE</th><th>RADAR</th><th>VOL 1H</th><th>BUY RATIO</th><th>LIQ</th><th>UMUR</th><th>CHAIN / DEX</th>
       </tr></thead><tbody id="rows"></tbody></table>
     </div>
   </div>
 
   <div class="card selected-card">
-    <div class="section-title">SELECTED</div>
+    <div class="section-title">DETAIL KANDIDAT</div>
     <div id="selected"><div class="empty">Pilih target di atas.</div></div>
-    <button id="reviewBtn" class="primary hidden" type="button">REVIEW</button>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;align-items:center">
+      <button id="reviewBtn" class="primary hidden" type="button">REVIEW</button>
+      <a id="dexLink" class="pill hidden" target="_blank" rel="noopener">DEXSCREENER ↗</a>
+      <a id="gmgnLink" class="pill hidden" target="_blank" rel="noopener">GMGN ↗</a>
+      <button id="copyBtn" class="hidden" type="button">COPY ALAMAT</button>
+    </div>
   </div>
 
   <div id="legacy" class="hidden">
@@ -120,24 +140,107 @@ async function load(){
   $('status').textContent='updated '+new Date().toLocaleTimeString();
  }catch(e){$('status').textContent='error: '+e.message}
 }
+function stageOf(x){return String((x&&x.stage)||'UNKNOWN')}
+const STAGE_CLS={'PRE-PUMP':'green','SIDEWAY':'cyan','RUNNING':'yellow','LATE':'red','DEAD':'muted','NEUTRAL':'muted','UNKNOWN':'muted'};
+const STAGE_HINT={'PRE-PUMP':'volume naik, harga diam','SIDEWAY':'ATR rapat','RUNNING':'sudah jalan','LATE':'terlambat','DEAD':'sepi','NEUTRAL':'pantau','UNKNOWN':'belum dinilai'};
+const num1=v=>Number.isFinite(Number(v))?Number(v).toFixed(1):'\u2014';
+const shortAddr=a=>{a=String(a||'');return a.length>12?a.slice(0,4)+'\u2026'+a.slice(-4):(a||'\u2014')};
+const stageBadge=x=>'<span class="pill stage '+(STAGE_CLS[stageOf(x)]||'muted')+'">'+esc(stageOf(x))+'</span>';
+let FILTER='all';
 function render(d){
+ DATA=d;
  const rows=d.rows||[], f=d.funnel||{}, dd=f.discovery||{};
- $('kOpp').textContent=rows.length;
- $('kScore').textContent=rows.length?money(rows.reduce((a,x)=>a+(x.volume_1h||0),0)/rows.length):'—';
- $('kPools').textContent=Object.keys(dd.chains||{}).length||0;
+ const pre=rows.filter(x=>stageOf(x)==='PRE-PUMP').length;
+ const side=rows.filter(x=>stageOf(x)==='SIDEWAY').length;
+ const avg=rows.length?rows.reduce((a,x)=>a+Number(x.volume_1h||0),0)/rows.length:0;
  const errors=(dd.errors||[]).length;
- const chains=Object.entries(dd.chains||{}).map(([k,v])=>k.toUpperCase()+': '+v).join(' · ');
- $('funnel').textContent='FOUND '+Number(f.discovered||0)+' · PAIRS '+Number(dd.pairs||0)+(chains?' · '+chains:'')+(errors?' · ERR '+errors:'');
- if(!rows.length) $('status').textContent=d.discovery_status==='NO_PAIRS'?'DexScreener tidak mengembalikan pair.':'Pair ditemukan, tetapi tidak lolos filter.';
- $('rows').innerHTML=rows.map((x,i)=>'<tr class="pick" onclick="selectPool('+i+')"><td><div class="token">'+esc(x.base||'?')+'</div><div class="sub">'+esc(x.name||'')+'</div></td><td><b>'+esc((x.chain||x.chainId||'?').toUpperCase())+'</b><div class="sub">'+esc(x.dex||'?')+'</div></td><td>'+ageTxt(x)+'d</td><td>'+money(x.volume_1h||0)+'</td><td>'+Number(x.buys_1h||0)+'</td><td>'+Number(x.sells_1h||0)+'</td><td>'+money(x.liquidity||0)+'</td></tr>').join('')||'<tr><td colspan="7" class="empty">Tidak ada kandidat.</td></tr>';
- if(rows.length) selectPool(0);
-}function selectPool(i){
- if(!DATA?.rows?.[i])return; selected=DATA.rows[i];
- const x=selected;
- $('selected').innerHTML='<div class="token" style="font-size:18px">'+esc(x.base||'?')+'</div><div class="sub">'+esc(x.name||'')+'</div><div style="margin:10px 0"><span class="pill">'+esc(statusOf(x)[0])+'</span><span class="pill">'+esc(ageTxt(x))+'d</span></div><div class="pulse-row"><span>Age</span><b>'+ageTxt(x,2)+'d</b></div><div class="pulse-row"><span>Volume 1h</span><b>'+money(x.volume_1h)+'</b></div><div class="pulse-row"><span>Volume 6h</span><b>'+money(x.volume_6h)+'</b></div><div class="pulse-row"><span>Volume 24h</span><b>'+money(x.volume_24h)+'</b></div><div class="pulse-row"><span>Buy 1h</span><b class="green">'+x.buys_1h+'</b></div><div class="pulse-row"><span>Sell 1h</span><b class="red">'+x.sells_1h+'</b></div><div class="pulse-row"><span>Buy ratio</span><b>'+Number((x.buy_ratio_1h||0)*100).toFixed(0)+'%</b></div><div class="pulse-row"><span>Liquidity</span><b>'+money(x.liquidity)+'</b></div>';
- $('why').innerHTML='<div class="reason"><span class="dotmini"></span>Pump <b>'+esc(x.pump_window||'LIVE')+'</b></div><div class="reason"><span class="dotmini"></span>Volume 1h <b>'+money(x.volume_1h)+'</b></div><div class="reason"><span class="dotmini"></span>Buy / Sell <b>'+x.buys_1h+' / '+x.sells_1h+'</b></div><div class="reason"><span class="dotmini"></span>Age <b>'+ageTxt(x,2)+'d</b></div>';
- $('riskSnap').innerHTML='<b>FLOW</b> · BUY '+x.buys_1h+' · SELL '+x.sells_1h+' · 24H VOL '+money(x.volume_24h)+'<br><span class="muted">Klik token untuk deep Review + Monte Carlo.</span>';
- $('selected').onclick=()=>review(x.pair,(x.base||'?')+' / '+(x.quote||'?'),x.chain);
+ const chains=Object.entries(dd.chains||{}).map(([k,v])=>k.toUpperCase()+': '+v).join(' \u00b7 ');
+ $('kOpp').textContent=rows.length;
+ $('kPre').textContent=pre;
+ $('kSide').textContent=side;
+ $('funnel').textContent='FOUND '+Number(f.discovered||0)+' \u00b7 PAIRS '+Number(dd.pairs||0)+
+   ' \u00b7 AVG VOL 1H '+money(avg)+' \u00b7 OHLCV '+Number(f.with_ohlcv||0)+'/'+Number(f.deep_scanned||0)+
+   (chains?' \u00b7 '+chains:'')+(errors?' \u00b7 ERR '+errors:'');
+ if(d.engine)$('engineTag').textContent=d.engine;
+ renderChips(); renderTable();
+ if(!rows.length)$('status').textContent=d.discovery_status==='NO_PAIRS'?'DexScreener tidak mengembalikan pair.':'Pair ditemukan, tetapi tidak lolos filter.';
+}
+function renderChips(){
+ const defs=[['all','SEMUA'],['pre-pump','PRE-PUMP'],['sideway','SIDEWAY'],['fresh','FRESH <72J'],['meteora','METEORA'],['meme','MEME']];
+ $('chips').innerHTML=defs.map(d=>'<button class="chip'+(FILTER===d[0]?' active':'')+'" onclick="setFilter(\''+d[0]+'\')">'+d[1]+'</button>').join('');
+}
+function visibleRows(){
+ const rows=(DATA&&DATA.rows)||[];
+ if(FILTER==='all')return rows;
+ if(FILTER==='fresh')return rows.filter(x=>x.age_h!=null&&Number(x.age_h)<=72);
+ if(FILTER==='meteora')return rows.filter(x=>x.meteora);
+ if(FILTER==='meme')return rows.filter(x=>Number(x.meme_score||0)>=35);
+ return rows.filter(x=>stageOf(x)===FILTER.toUpperCase());
+}
+function setFilter(k){FILTER=k;renderChips();renderTable();if(visibleRows().length)selectPool(0);}
+function renderTable(){
+ const rows=visibleRows();
+ $('rows').innerHTML=rows.map((x,i)=>{
+  const accel=Number(x.vol_accel||0), radar=clamp(Number(x.radar||0),0,100);
+  return '<tr class="pick" onclick="selectPool('+i+')">'+
+   '<td><div class="token">'+esc(x.base||'?')+'</div><div class="mono">'+esc(shortAddr(x.token_address||x.token))+'</div></td>'+
+   '<td>'+stageBadge(x)+'<div class="sub">'+esc(x.stage_basis==='ohlcv'?'OHLCV':'snapshot')+'</div></td>'+
+   '<td><b class="'+scoreClass(radar)+'">'+num1(radar)+'</b><div class="barline"><i style="width:'+radar+'%"></i></div></td>'+
+   '<td>'+money(x.volume_1h||0)+'<div class="sub">'+(accel?num1(accel)+'x/hari':'')+'</div></td>'+
+   '<td>'+Number((x.buy_ratio_1h||0)*100).toFixed(0)+'%<div class="sub">'+Number(x.buys_1h||0)+' / '+Number(x.sells_1h||0)+'</div></td>'+
+   '<td>'+money(x.liquidity||0)+'</td>'+
+   '<td>'+ageTxt(x)+'d<div class="sub">'+esc(STAGE_HINT[stageOf(x)]||'')+'</div></td>'+
+   '<td><b>'+esc(String(x.chain||'?').toUpperCase())+'</b><div class="sub">'+esc(x.dex||'?')+'</div></td></tr>';
+ }).join('')||'<tr><td colspan="8" class="empty">Tidak ada kandidat untuk filter ini.</td></tr>';
+ if(rows.length)selectPool(0);
+}
+function selectPool(i){
+ const rows=visibleRows(); if(!rows[i])return; const x=rows[i]; selected=x;
+ const reasons=(x.reasons||[]).slice(0,4), warnings=(x.warnings||[]).slice(0,3);
+ const snap=x.snapshot||{};
+ const metric=(label,value,cls)=>'<div class="mini"><div class="label">'+label+'</div><div class="value '+(cls||'')+'">'+value+'</div></div>';
+ const row=(label,value)=>'<div class="pulse-row"><span>'+label+'</span><b>'+value+'</b></div>';
+ const inflow=snap.liquidity_inflow_pct;
+ $('selected').innerHTML=
+  '<div class="sel-head"><div><div class="token" style="font-size:18px">'+esc(x.base||'?')+'</div>'+
+   '<div class="sub">'+esc(x.name||'')+' \u00b7 <span class="mono" title="'+esc(x.token_address||'')+'">'+esc(x.token_address||'\u2014')+'</span></div></div>'+
+   '<div>'+stageBadge(x)+'<span class="pill '+scoreClass(Number(x.radar||0))+'">RADAR '+num1(x.radar)+'</span>'+
+   '<span class="pill">'+esc(statusOf(x)[0])+'</span><span class="pill">'+esc(ageTxt(x))+'d</span>'+
+   '<span class="pill '+(x.has_ohlcv?'green':'yellow')+'">'+(x.has_ohlcv?'OHLCV '+Number(x.candles||0):'SNAPSHOT')+'</span></div></div>'+
+  '<div class="sel-grid">'+
+   metric('SIDEWAY',num1(x.sideway)+(x.sideway!=null?'/100':''),Number(x.sideway||0)>=60?'green':Number(x.sideway||0)>=45?'yellow':'red')+
+   metric('PRE-PUMP',num1(x.prepump)+(x.prepump!=null?'/100':''),Number(x.prepump||0)>=60?'green':Number(x.prepump||0)>=45?'yellow':'red')+
+   metric('VOL ACCEL',num1(x.vol_accel)+'x',Number(x.vol_accel||0)>=1.5?'green':'yellow')+
+   metric('BUY RATIO',Number((x.buy_ratio_1h||0)*100).toFixed(0)+'%',Number(x.buy_ratio_1h||0)>=0.5?'green':'red')+
+   metric('TURNOVER',Number(x.turnover||0).toFixed(3),Number(x.turnover||0)>10?'red':'green')+
+   metric('FLOW',num1(x.flow_score),Number(x.flow_score||0)>=60?'green':'yellow')+
+   metric('FEE POT',num1(x.fee_potential),Number(x.fee_potential||0)>=50?'green':'yellow')+
+   metric('SAFETY',num1(x.safety),Number(x.safety||0)>=60?'green':'yellow')+
+  '</div>'+
+  '<div class="sel-cols"><div>'+
+   row('Alamat token','<span class="mono">'+esc(x.token_address||'\u2014')+'</span>')+
+   row('Alamat pair','<span class="mono">'+esc(x.pair_address||x.pair||'\u2014')+'</span>')+
+   row('Volume m5 / 1h',money(x.volume_m5||0)+' / '+money(x.volume_1h||0))+
+   row('Volume 6h / 24h',money(x.volume_6h||0)+' / '+money(x.volume_24h||0))+
+   row('Txns 1h / 6h / 24h',Number(x.txns_1h||0)+' / '+Number(x.txns_6h||0)+' / '+Number(x.txns_24h||0))+
+   row('Likuiditas',money(x.liquidity||0))+
+   row('Harga',x.price?String(x.price):'\u2014')+
+   row('Perubahan 1h / 24h',(Number(x.h1||0)>=0?'+':'')+num1(x.h1)+'% / '+(Number(x.h24||0)>=0?'+':'')+num1(x.h24)+'%')+
+   row('Umur',ageTxt(x,2)+' hari')+
+   row('Sampel histori',snap.samples?Number(snap.samples)+'x'+(inflow!=null?' \u00b7 liq '+(inflow>=0?'+':'')+(Number(inflow)*100).toFixed(1)+'%':''):'\u2014')+
+  '</div><div>'+
+   (reasons.length?reasons.map(r=>'<div class="reason"><span class="dotmini"></span>'+esc(r)+'</div>').join(''):'<div class="reason sub">Belum ada alasan kuat dari data sekarang.</div>')+
+   warnings.map(w=>'<div class="reason"><span class="dotmini red"></span>'+esc(w)+'</div>').join('')+
+  '</div></div>';
+ const rb=$('reviewBtn'), dl=$('dexLink'), gl=$('gmgnLink'), cb=$('copyBtn');
+ rb.classList.remove('hidden');
+ rb.onclick=()=>review(x.pair||x.pair_address,(x.base||'?')+' / '+(x.quote||'?'),x.chain);
+ if(x.url){dl.href=x.url;dl.classList.remove('hidden')}else{dl.classList.add('hidden')}
+ if(x.gmgn_url){gl.href=x.gmgn_url;gl.classList.remove('hidden')}else{gl.classList.add('hidden')}
+ if(x.token_address){
+  cb.classList.remove('hidden');
+  cb.onclick=()=>{if(typeof navigator!=='undefined'&&navigator.clipboard)navigator.clipboard.writeText(String(x.token_address))};
+ }else{cb.classList.add('hidden')}
 }
 async function review(pair,name,chain){
  $('dashboard').classList.add('hidden'); $('review').style.display='block';

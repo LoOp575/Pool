@@ -3,9 +3,12 @@ from __future__ import annotations
 import json, math, random, statistics, time, urllib.request, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from dlmm_lp_engine import (
-    Candle, math_engine, classify_regime, range_engine,
+    Candle, atr, mean, stdev, math_engine, classify_regime, range_engine,
     bootstrap_monte_carlo, risk_engine, risk_score, fee_metrics,
 )
+from pathlib import Path
+
+from radar_state import OhlcvCache, SnapshotStore
 
 UA="pool-dlmm-dashboard/1.0"; DEX_URL="https://api.dexscreener.com"; TIMEOUT=5
 
@@ -37,7 +40,7 @@ def clamp(x,a,b):return max(a,min(b,x))
 def score01(x):return clamp(float(x),0,1)
 def safe_div(a,b,d=0):return a/b if b else d
 
-FORMULA_ENGINE_VERSION = "POOL-INTEL-5"
+FORMULA_ENGINE_VERSION = "POOL-INTEL-6"
 
 
 class NotFound(RuntimeError):
@@ -1462,14 +1465,371 @@ def review_pair(pair_address, fee_apr=0, horizon_bars=96, mc_paths=2000,
     )
 
 
-def scan(limit=None, meteora=None):
-    """Tool-Trade radar -> Pool formula pipeline.
+# --- Radar POOL-INTEL-6: fase koin (sideway / pre-pump) ------------------------
+# Scanner lama hanya menyaring "ramai". Blok ini menambah dimensi waktu:
+# snapshot multi-jendela (m5/h1/h6/h24) + candle OHLCV top-N + histori snapshot
+# lokal, lalu memberi label fase dan skor radar.
+# Semua bobot di bawah adalah pilihan desain yang BELUM dikalibrasi backtest
+# (lihat backtest_radar.py) — jangan dibaca sebagai probabilitas.
 
-    Tool-Trade supplies discovery and pair selection. Pool Review supplies
-    the actual intelligence, Monte Carlo, range and LP analysis.
+RADAR_DEEP_DEFAULT = 8
+RADAR_DEEP_MAX = 20
+RADAR_MIN_LIQUIDITY = 10_000
+MEME_PAIR_THRESHOLD = 35
+# Penalti skor radar per fase (lihat FORMULA_ENGINE.md).
+STAGE_MULTIPLIER = {
+    "DEAD": 0.30, "LATE": 0.65, "NEUTRAL": 0.85,
+    "RUNNING": 0.95, "SIDEWAY": 1.00, "PRE-PUMP": 1.00,
+}
 
-    limit   -> optional cap on returned rows (used by the local web terminal)
-    meteora -> when truthy, keep only Meteora DLMM pairs
+_STATE_STORE = None
+_OHLCV_CACHE = OhlcvCache()
+
+
+def _state_store():
+    global _STATE_STORE
+    if _STATE_STORE is None:
+        _STATE_STORE = SnapshotStore()
+    return _STATE_STORE
+
+
+def flow_metrics(p):
+    """Ringkas snapshot DexScreener menjadi fitur aliran (tanpa API tambahan)."""
+    vol = p.get("volume") or {}
+    txns = p.get("txns") or {}
+    liq = float((p.get("liquidity") or {}).get("usd") or 0)
+
+    def window(name):
+        t = txns.get(name) or {}
+        buys = int(t.get("buys") or 0)
+        sells = int(t.get("sells") or 0)
+        total = buys + sells
+        return buys, sells, total, safe_div(buys, total, 0.5)
+
+    b5, s5, t5, r5 = window("m5")
+    b1, s1, t1, r1 = window("h1")
+    b6, s6, t6, r6 = window("h6")
+    b24, s24, t24, r24 = window("h24")
+
+    v5 = float(vol.get("m5") or 0)
+    v1 = float(vol.get("h1") or 0)
+    v6 = float(vol.get("h6") or 0)
+    v24 = float(vol.get("h24") or 0)
+
+    vol_accel = safe_div(v1, max(v24 / 24.0, 1e-9), 0.0)
+    tx_accel = safe_div(t1, max(t24 / 24.0, 1e-9), 0.0)
+    turnover = safe_div(v1, max(liq, 1.0), 0.0)
+    if t5:
+        buy_slope = r5 - r6
+    else:
+        buy_slope = r1 - r6
+
+    return {
+        "volume_m5": v5, "volume_1h": v1, "volume_6h": v6, "volume_24h": v24,
+        "txns_m5": t5, "txns_1h": t1, "txns_6h": t6, "txns_24h": t24,
+        "buys_1h": b1, "sells_1h": s1,
+        "buy_ratio_m5": r5, "buy_ratio_1h": r1, "buy_ratio_6h": r6, "buy_ratio_24h": r24,
+        "vol_accel": vol_accel, "tx_accel": tx_accel,
+        "turnover": turnover, "buy_slope": buy_slope,
+    }
+
+
+def candle_features(candles, bar_minutes=15):
+    """Fitur fase dari candle OHLCV asli. None bila data kurang dari 30 bar."""
+    if not candles or len(candles) < 30:
+        return None
+    highs = [c.high for c in candles]
+    lows = [c.low for c in candles]
+    closes = [c.close for c in candles]
+    vols = [c.volume for c in candles]
+    price = closes[-1]
+    if price <= 0:
+        return None
+
+    atr_short = atr(highs[-30:], lows[-30:], closes[-30:], 14)
+    atr_long = atr(highs, lows, closes, 50)
+    compression = safe_div(atr_short, max(atr_long, 1e-12), 1.0)
+
+    n = min(48, len(closes) - 1)
+    net = abs(closes[-1] - closes[-n - 1])
+    path = sum(abs(closes[i] - closes[i - 1]) for i in range(len(closes) - n, len(closes)))
+    drift = safe_div(net, max(path, 1e-12), 1.0)
+
+    hi = max(highs[-n:])
+    lo = min(lows[-n:])
+    range_pos = clamp(safe_div(price - lo, max(hi - lo, 1e-12), 0.5), 0, 1)
+
+    base = vols[-80:-20] or vols[:-20] or vols
+    base_mean = mean(base)
+    base_std = stdev(base)
+    recent = mean(vols[-5:])
+    # Lantai dispersi 5% dari rata-rata: baseline volume yang hampir konstan
+    # membuat stdev ~0 dan z-score meledak (mis. 300 sigma) hanya karena
+    # pembaginya kecil, bukan karena lonjakan volumenya nyata.
+    denom = max(base_std, 0.05 * base_mean, 1e-9)
+    vol_z = clamp(safe_div(recent - base_mean, denom, 0.0), -10.0, 10.0)
+    vol_dryup = safe_div(mean(vols[-20:]), max(base_mean, 1e-12), 1.0)
+    vol_thrust = safe_div(mean(vols[-5:]), max(mean(vols[-20:]), 1e-12), 1.0)
+
+    ret_6 = safe_div(price - closes[-7], closes[-7], 0.0) if len(closes) >= 7 else 0.0
+    bars_24h = max(1, int(round(1440 / max(1, int(bar_minutes)))))
+    high_24h = max(highs[-bars_24h:])
+    breakout = clamp(safe_div(price, max(high_24h, 1e-12), 1.0), 0, 1)
+
+    return {
+        "candles": len(candles), "bar_minutes": int(bar_minutes), "price": price,
+        "atr_pct": safe_div(atr_short, price, 0.0),
+        "compression": compression, "drift": drift, "range_pos": range_pos,
+        "vol_z": vol_z, "vol_dryup": vol_dryup, "vol_thrust": vol_thrust,
+        "ret_6": ret_6, "breakout": breakout, "high_24h": high_24h,
+    }
+
+
+def sideway_score(f):
+    """0-100: seberapa cocok untuk fee farming.
+
+    Empat hal yang dinilai:
+    - kompresi ATR (ATR14 vs ATR50) turun -> pasar sedang mengkerut;
+    - drift rendah -> harga bolak-balik, bukan tren;
+    - volatilitas absolut rendah (ATR% per bar kecil) -> range tidak melebar;
+    - harga tidak menempel di tepi range dan volume tidak meledak.
+    """
+    if not f:
+        return None
+    comp = clamp((f["compression"] - 0.5) / 0.6, 0, 1)
+    chop = clamp(f["drift"] / 0.6, 0, 1)
+    calm = 1 - clamp(f["atr_pct"] / 0.06, 0, 1)
+    center = 1 - min(abs(f["range_pos"] - 0.5) * 2, 1)
+    quiet = 1 - clamp(f["vol_z"] / 3.0, 0, 1)
+    return clamp(100 * (0.30 * (1 - comp) + 0.25 * (1 - chop) + 0.20 * calm
+                        + 0.15 * center + 0.10 * quiet), 0, 100)
+
+
+def prepump_score(f, flow=None):
+    """0-100: volume mendahului harga (lonjakan volume, harga masih kalem)."""
+    if not f:
+        return None
+    thrust = clamp(f["vol_z"] / 3.0, 0, 1)
+    lag = 1 - clamp(abs(f["ret_6"]) / 0.15, 0, 1)
+    spring = clamp(f["breakout"], 0, 1)
+    slope = (flow or {}).get("buy_slope") or 0.0
+    buy = clamp(slope * 2.0 + 0.5, 0, 1)
+    return clamp(100 * (0.40 * thrust + 0.25 * lag + 0.15 * spring + 0.20 * buy), 0, 100)
+
+
+def _snapshot_sideway(flow, h1, h6, h24):
+    calm = 1 - clamp((abs(h1) / 12 + abs(h6) / 30 + abs(h24) / 80) / 3.0, 0, 1)
+    balanced = 1 - min(abs(flow["buy_ratio_1h"] - 0.5) * 4, 1)
+    steady = 1 - clamp(abs(math.log(max(flow["vol_accel"], 1e-6))), 0, 1)
+    return clamp(100 * (0.45 * calm + 0.30 * balanced + 0.25 * steady), 0, 100)
+
+
+def _snapshot_prepump(flow, h1):
+    accel = clamp((flow["vol_accel"] - 1) / 2.0, 0, 1)
+    lag = 1 - clamp(abs(h1) / 12.0, 0, 1)
+    buy = clamp((flow["buy_ratio_1h"] - 0.5) * 4, 0, 1)
+    return clamp(100 * (0.45 * accel + 0.30 * lag + 0.25 * buy), 0, 100)
+
+
+def _flow_score(flow):
+    accel = clamp(math.log1p(max(flow["vol_accel"], 0)) / math.log1p(3), 0, 1)
+    tx = clamp(math.log1p(max(flow["tx_accel"], 0)) / math.log1p(3), 0, 1)
+    buy = clamp(flow["buy_ratio_1h"], 0, 1)
+    return clamp(0.45 * accel + 0.25 * tx + 0.30 * buy, 0, 1)
+
+
+def _accumulation(snapshot, h1, h6):
+    """Likuiditas masuk saat harga diam = akumulasi (butuh histori scan)."""
+    inflow = (snapshot or {}).get("liquidity_inflow_pct")
+    if inflow is None:
+        return 0.5
+    inflow_score = clamp(inflow / 0.15, 0, 1)
+    flat = 1 - clamp((abs(h1) + abs(h6)) / 40.0, 0, 1)
+    return clamp(0.65 * inflow_score + 0.35 * flat, 0, 1)
+
+
+def _safety(h1, h24, turnover):
+    late = clamp((abs(h1) - 10) / 40.0, 0, 1)
+    wild = clamp((abs(h24) - 40) / 160.0, 0, 1)
+    wash = 1 if turnover > 10 else 0
+    return clamp(1 - 0.45 * late - 0.35 * wild - 0.20 * wash, 0, 1)
+
+
+def _stage_label(row, sideway, prepump, has_ohlcv):
+    liq = float(row.get("liquidity") or 0)
+    tx24 = int(row.get("txns_24h") or 0)
+    v24 = float(row.get("volume_24h") or 0)
+    h1 = float(row.get("h1") or 0)
+    h24 = float(row.get("h24") or 0)
+    turnover = float(row.get("turnover") or 0)
+    if liq <= 0 or v24 <= 0 or turnover <= 0.005 or (tx24 < 5 and v24 < 1000):
+        return "DEAD"
+    if h1 >= 30 or h24 >= 120:
+        return "LATE"
+    if h1 >= 10 or h24 >= 30:
+        return "RUNNING"
+    # Range mati bukan target fee farming: butuh aktivitas minimum agar fee
+    # benar-benar terkumpul (turnover 1h >= 2% likuiditas).
+    if turnover < 0.02:
+        return "NEUTRAL"
+    prepump_cut = 60 if has_ohlcv else 55
+    if prepump >= prepump_cut and prepump >= sideway:
+        return "PRE-PUMP"
+    if sideway >= (55 if has_ohlcv else 50):
+        return "SIDEWAY"
+    return "NEUTRAL"
+
+
+def _row_reasons(row, features, flow):
+    out = []
+    if row.get("vol_accel", 0) >= 1.5:
+        out.append(f"volume 1h {row['vol_accel']:.1f}x rata-rata harian")
+    if row.get("buy_slope", 0) >= 0.05:
+        out.append(f"tekanan beli naik (buy {row['buy_ratio_1h'] * 100:.0f}%)")
+    if features:
+        if features["compression"] <= 0.75:
+            out.append(f"ATR mengkerut {features['compression']:.2f}x (coiling)")
+        if features["vol_z"] >= 2:
+            out.append(f"lonjakan volume {features['vol_z']:.1f} sigma")
+        if features["breakout"] >= 0.95:
+            out.append(f"harga menempel 24h high ({features['breakout'] * 100:.0f}%)")
+        if abs(features["ret_6"]) <= 0.03:
+            out.append("harga belum bergerak dalam 6 bar terakhir")
+    inflow = (row.get("snapshot") or {}).get("liquidity_inflow_pct")
+    if inflow is not None and inflow >= 0.05:
+        out.append(f"likuiditas masuk +{inflow * 100:.1f}% sejak scan sebelumnya")
+    if row.get("age_h") is not None:
+        out.append(f"umur {row['age_h']:.1f} jam")
+    return out[:5]
+
+
+def _row_warnings(row, features):
+    out = []
+    if row.get("turnover", 0) > 10:
+        out.append("turnover ekstrem - waspada wash trading")
+    if row.get("volume_1h", 0) <= 0:
+        out.append("tidak ada volume 1 jam")
+    if abs(row.get("buy_ratio_1h", 0.5) - 0.5) >= 0.30:
+        out.append("arus buy/sell terlalu berat sebelah")
+    if row.get("h1", 0) >= 25:
+        out.append("harga sudah bergerak jauh - risiko masuk terlambat")
+    if features is None:
+        out.append("candle historis belum tersedia - fase dibaca dari snapshot")
+    return out[:4]
+
+
+def score_radar_row(row):
+    """(Re)hitung skor & label fase dari field dasar + fitur candle (bila ada)."""
+    flow = row.get("_flow") or {}
+    features = row.get("features")
+    h1, h6, h24 = float(row.get("h1") or 0), float(row.get("h6") or 0), float(row.get("h24") or 0)
+    turnover = flow.get("turnover", 0.0)
+
+    sideway = sideway_score(features) if features else _snapshot_sideway(flow, h1, h6, h24)
+    prepump = prepump_score(features, flow) if features else _snapshot_prepump(flow, h1)
+    sideway = 0.0 if sideway is None else sideway
+    prepump = 0.0 if prepump is None else prepump
+
+    liquidity_quality = score01(math.log1p(max(float(row.get("liquidity") or 0), 0)) / math.log1p(2_000_000))
+    fee_potential = score01(math.log1p(max(turnover, 0)) / math.log1p(20))
+    flow_score = _flow_score(flow)
+    safety = _safety(h1, h24, turnover)
+    accumulation = _accumulation(row.get("snapshot"), h1, h6)
+    meme = float(row.get("meme_score") or 0)
+
+    raw_radar = clamp(100 * (
+        0.28 * max(sideway, prepump) / 100.0 +
+        0.18 * fee_potential +
+        0.14 * flow_score +
+        0.12 * liquidity_quality +
+        0.10 * meme / 100.0 +
+        0.10 * safety +
+        0.08 * accumulation
+    ), 0, 100)
+
+    row.update({
+        "sideway": round(sideway, 2),
+        "prepump": round(prepump, 2),
+        "flow_score": round(100 * flow_score, 2),
+        "fee_potential": round(100 * fee_potential, 2),
+        "liquidity_quality": round(100 * liquidity_quality, 2),
+        "safety": round(100 * safety, 2),
+        "accumulation": round(100 * accumulation, 2),
+        "radar_raw": round(raw_radar, 2),
+        "vol_accel": round(flow.get("vol_accel", 0.0), 3),
+        "tx_accel": round(flow.get("tx_accel", 0.0), 3),
+        "turnover": round(turnover, 4),
+        "buy_slope": round(flow.get("buy_slope", 0.0), 4),
+    })
+    row["stage"] = _stage_label(row, sideway, prepump, features is not None)
+    row["stage_basis"] = "ohlcv" if features else "snapshot"
+    row["stage_confidence"] = "MEDIUM" if features else "LOW"
+    # Skor radar dikalikan penalti fase: pool mati atau yang sudah lari tidak
+    # boleh mengalahkan kandidat sehat hanya karena skor komponennya tinggi.
+    row["radar"] = round(raw_radar * STAGE_MULTIPLIER.get(row["stage"], 1.0), 2)
+    row["reasons"] = _row_reasons(row, features, flow)
+    row["warnings"] = _row_warnings(row, features)
+    return row
+
+
+def enrich_rows_with_ohlcv(rows, workers=4, cache=None):
+    """Deep scan top-N: tarik candle (via cache) lalu hitung ulang fase."""
+    cache = cache or _OHLCV_CACHE
+    if not rows:
+        return rows
+
+    def work(row):
+        key = f"{row.get('chain')}:{row.get('pair')}"
+        hit = cache.get(key)
+        if hit is not None:
+            candles, diag = hit
+        else:
+            try:
+                candles, diag = fetch_ohlcv(row.get("chain"), row.get("pair"), row.get("token"))
+            except Exception as exc:
+                candles, diag = [], {"source": "GeckoTerminal", "aggregate": None,
+                                     "error": str(exc)[:120]}
+            cache.put(key, (candles, diag))
+        row["ohlcv"] = {"candles": len(candles), "aggregate": diag.get("aggregate"),
+                        "error": diag.get("error")}
+        if len(candles) >= MIN_HISTORICAL_CANDLES:
+            bar_minutes = int(diag.get("aggregate") or 15)
+            features = candle_features(candles, bar_minutes)
+            if features:
+                row["features"] = features
+                row["has_ohlcv"] = True
+                row["candles"] = len(candles)
+                score_radar_row(row)
+        return row
+
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(rows)))) as pool:
+        list(pool.map(work, rows))
+    return rows
+
+
+def _normalize_stage(value):
+    text = str(value or "").strip().upper().replace("_", "-")
+    if not text or text in {"ALL", "ANY", "*"}:
+        return None
+    aliases = {"PRE-PUMP": "PRE-PUMP", "PREPUMP": "PRE-PUMP", "IGNITION": "PRE-PUMP",
+               "SIDEWAY": "SIDEWAY", "SIDEWAYS": "SIDEWAY", "ACCUMULATION": "SIDEWAY",
+               "RUNNING": "RUNNING", "LATE": "LATE", "DEAD": "DEAD", "NEUTRAL": "NEUTRAL"}
+    return aliases.get(text, text)
+
+
+def scan(limit=None, meteora=None, meme=None, stage=None, deep=RADAR_DEEP_DEFAULT,
+         max_age_h=None, min_liq=None, max_liq=None):
+    """Radar discovery + klasifikasi fase koin meme.
+
+    Tahapan:
+      1. discovery DexScreener (semua chain/DEX)
+      2. gate likuiditas/volume/aktivitas (tetap FILTER, tanpa formula)
+      3. fitur aliran snapshot + identitas meme + delta histori lokal
+      4. deep scan top-N: candle GeckoTerminal -> sideway/pre-pump
+      5. filter (meteora/meme/stage/umur/likuiditas) + urut skor radar
+
+    limit / meteora / meme / stage / deep / max_age_h / min_liq / max_liq
+    mengatur keluaran; None berarti tanpa filter.
     """
     discovered, discovery_diag = fetch_dexscreener_pairs()
 
@@ -1484,10 +1844,14 @@ def scan(limit=None, meteora=None):
         "row_errors": 0,
         "row_error_samples": [],
         "discovery": discovery_diag,
+        "deep_requested": 0,
+        "deep_scanned": 0,
+        "with_ohlcv": 0,
+        "stages": {},
     }
+    store = _state_store()
 
-    # Match Tool-Trade: group by chain + base token, then keep the pair with
-    # the highest liquidity before applying eligibility filters.
+    # Group per chain + base token, ambil pair dengan likuiditas tertinggi.
     grouped = {}
     for p in discovered:
         if not isinstance(p, dict):
@@ -1503,6 +1867,7 @@ def scan(limit=None, meteora=None):
         if old is None or liq > old_liq:
             grouped[key] = p
 
+    rows = []
     for p in grouped.values():
         try:
             chain = str(p.get("chainId") or "").strip().lower()
@@ -1511,142 +1876,215 @@ def scan(limit=None, meteora=None):
             symbol = str(base.get("symbol") or "").strip()
             name = str(base.get("name") or "").strip()
             pair = str(p.get("pairAddress") or "").strip()
+            price = float(p.get("priceUsd") or 0)
 
             if not chain or not token or not symbol or not pair:
                 continue
             funnel["chains"] += 1
             funnel["token_data"] += 1
 
-            # Exact Tool-Trade server-side eligibility gates.
             liquidity = float((p.get("liquidity") or {}).get("usd") or 0)
-            if liquidity < 10_000:
+            if liquidity < RADAR_MIN_LIQUIDITY:
                 continue
             funnel["liquidity"] += 1
 
-            volume = p.get("volume") or {}
-            txns = p.get("txns") or {}
-            changes = p.get("priceChange") or {}
-            v1 = float(volume.get("h1") or 0)
-            v6 = float(volume.get("h6") or 0)
-            v24 = float(volume.get("h24") or 0)
-
-            t1 = txns.get("h1") or {}
-            t6 = txns.get("h6") or {}
-            t24 = txns.get("h24") or {}
-            buys_1h = int(t1.get("buys") or 0)
-            sells_1h = int(t1.get("sells") or 0)
-            buys_6h = int(t6.get("buys") or 0)
-            sells_6h = int(t6.get("sells") or 0)
-            buys_24h = int(t24.get("buys") or 0)
-            sells_24h = int(t24.get("sells") or 0)
-
-            # Dua gate terpisah supaya funnel jujur: volume dulu, lalu aktivitas.
-            if v1 <= 0:
+            flow = flow_metrics(p)
+            if flow["volume_1h"] <= 0:
                 continue
             funnel["volume"] += 1
-            if buys_1h < 1:
+            if flow["buys_1h"] < 1:
                 continue
             funnel["activity"] += 1
 
             created = p.get("pairCreatedAt")
-            age_h = (
-                max(0.0, (time.time() * 1000 - float(created)) / 3_600_000)
-                if created else None
+            age_h = (max(0.0, (time.time() * 1000 - float(created)) / 3_600_000)
+                     if created else None)
+
+            h1, h6, h24, m5 = _change(p, "h1"), _change(p, "h6"), _change(p, "h24"), _change(p, "m5")
+            meme_score, meme_reasons = memecoin_score(p)
+            if age_h is None:
+                fresh_score, fresh_reasons = 0.0, ["umur tidak diketahui"]
+            else:
+                fresh_score, fresh_reasons = fresh_entry_score(
+                    p, meme_score, age_h, h1, h6, h24,
+                    flow["volume_1h"], flow["volume_24h"], liquidity,
+                    flow["txns_1h"], flow["buy_ratio_1h"],
+                )
+
+            delta = store.observe(
+                f"{chain}:{pair.lower()}",
+                {"liquidity": liquidity, "volume_1h": flow["volume_1h"], "price": price},
             )
 
-            total_1h = buys_1h + sells_1h
-            total_6h = buys_6h + sells_6h
-            total_24h = buys_24h + sells_24h
-            buy_ratio = safe_div(buys_1h, total_1h, 0.5)
-
-            rows = {
+            row = {
                 "token": token,
+                "token_address": token,
                 "chain": chain,
                 "base": symbol,
                 "name": name,
                 "quote": (p.get("quoteToken") or {}).get("symbol"),
                 "pair": pair,
+                "pair_address": pair,
                 "dex": p.get("dexId"),
                 "url": p.get("url"),
-                "price": float(p.get("priceUsd") or 0),
+                "price": price,
                 "age_h": round(age_h, 2) if age_h is not None else None,
                 "age_days": round(age_h / 24, 2) if age_h is not None else None,
-                "volume_1h": v1,
-                "volume_6h": v6,
-                "volume_24h": v24,
-                "buys_1h": buys_1h,
-                "sells_1h": sells_1h,
-                "buys_6h": buys_6h,
-                "sells_6h": sells_6h,
-                "buys_24h": buys_24h,
-                "sells_24h": sells_24h,
-                "transactions_1h": total_1h,
-                "transactions_6h": total_6h,
-                "transactions_24h": total_24h,
-                "buy_ratio_1h": round(buy_ratio, 4),
+                "volume_m5": flow["volume_m5"],
+                "volume_1h": flow["volume_1h"],
+                "volume_6h": flow["volume_6h"],
+                "volume_24h": flow["volume_24h"],
+                "txns_m5": flow["txns_m5"],
+                "txns_1h": flow["txns_1h"],
+                "txns_6h": flow["txns_6h"],
+                "txns_24h": flow["txns_24h"],
+                "buys_1h": flow["buys_1h"],
+                "sells_1h": flow["sells_1h"],
+                "transactions_1h": flow["txns_1h"],
+                "transactions_6h": flow["txns_6h"],
+                "transactions_24h": flow["txns_24h"],
+                "buy_ratio_m5": round(flow["buy_ratio_m5"], 4),
+                "buy_ratio_1h": round(flow["buy_ratio_1h"], 4),
+                "buy_ratio_6h": round(flow["buy_ratio_6h"], 4),
+                "buy_ratio_24h": round(flow["buy_ratio_24h"], 4),
                 "liquidity": liquidity,
-                "h1": float(changes.get("h1") or 0),
-                "h6": float(changes.get("h6") or 0),
-                "h24": float(changes.get("h24") or 0),
-                "scan_tier": "TOOL_TRADE_RADAR",
-                "scanner_role": "FILTER_ONLY",
-                "source": "Tool-Trade / DexScreener",
-                "history_available": False,
-                "data_confidence": "LIVE",
-                "meteora": str(p.get("dexId") or "").lower() in {
-                    "meteora", "meteora-dlmm", "meteora-dlmm2"
-                },
+                "h1": h1,
+                "h6": h6,
+                "h24": h24,
+                "m5": m5,
+                "meme_score": round(meme_score, 2),
+                "meme_reasons": meme_reasons,
+                "fresh_score": round(fresh_score, 2),
+                "fresh_reasons": fresh_reasons,
+                "meteora": str(p.get("dexId") or "").lower() in {"meteora", "meteora-dlmm", "meteora-dlmm2"},
                 "gmgn_url": gmgn_url(token),
+                "history_available": False,
+                "has_ohlcv": False,
+                "candles": 0,
+                "scan_tier": "RADAR_V2",
+                "scanner_role": "FILTER_PLUS_PHASE",
+                "source": "Tool-Trade / DexScreener",
+                "data_confidence": "LIVE",
+                "snapshot": {
+                    "samples": delta["samples"],
+                    "age_minutes": delta["age_minutes"],
+                    "liquidity_inflow_pct": delta["liquidity_inflow_pct"],
+                    "volume_delta_pct": delta["volume_delta_pct"],
+                    "price_delta_pct": delta["price_delta_pct"],
+                },
+                "_flow": flow,
             }
-
-            # Simpan baris apa adanya untuk Review. Tidak ada formula Pool di
-            # tahap scan (scanner_role = FILTER_ONLY).
-            funnel.setdefault("_rows", []).append(rows)
-
+            rows.append(score_radar_row(row))
         except Exception as exc:
             funnel["row_errors"] += 1
             if len(funnel["row_error_samples"]) < 8:
                 funnel["row_error_samples"].append(str(exc)[:180])
 
-    rows = funnel.pop("_rows", [])
+    # Deep scan top-N berdasarkan skor snapshot (kuota GeckoTerminal dijaga).
+    try:
+        deep_n = int(clamp(deep if deep is not None else RADAR_DEEP_DEFAULT, 0, RADAR_DEEP_MAX))
+    except (TypeError, ValueError):
+        deep_n = RADAR_DEEP_DEFAULT
+    funnel["deep_requested"] = deep_n
+    if deep_n and rows:
+        top = sorted(rows, key=lambda r: r.get("radar", 0), reverse=True)[:deep_n]
+        enrich_rows_with_ohlcv(top)
+        funnel["deep_scanned"] = len(top)
+        funnel["with_ohlcv"] = sum(1 for r in rows if r.get("has_ohlcv"))
+
+    for row in rows:
+        row["history_available"] = bool(row.get("has_ohlcv"))
+        row["data_confidence"] = "OHLCV" if row.get("has_ohlcv") else "LIVE"
+
+    funnel["stages"] = {}
+    for row in rows:
+        label = row.get("stage", "NEUTRAL")
+        funnel["stages"][label] = int(funnel["stages"].get(label, 0)) + 1
+
+    stage_filter = _normalize_stage(stage)
     if meteora:
         rows = [r for r in rows if r.get("meteora")]
-    rows.sort(
-        key=lambda x: (
-            x["transactions_1h"],
-            x["volume_1h"],
-            x["liquidity"],
-            x["transactions_6h"],
-            x["volume_6h"],
-        ),
-        reverse=True,
-    )
+    if meme:
+        rows = [r for r in rows if float(r.get("meme_score") or 0) >= MEME_PAIR_THRESHOLD]
+    if stage_filter:
+        rows = [r for r in rows if r.get("stage") == stage_filter]
+    if max_age_h is not None:
+        rows = [r for r in rows if r.get("age_h") is None or float(r["age_h"]) <= float(max_age_h)]
+    if min_liq is not None:
+        rows = [r for r in rows if float(r.get("liquidity") or 0) >= float(min_liq)]
+    if max_liq is not None:
+        rows = [r for r in rows if float(r.get("liquidity") or 0) <= float(max_liq)]
+
+    rows.sort(key=lambda r: r.get("radar", 0), reverse=True)
     funnel["final"] = len(rows)
+
+    store.save()
+
     if limit is not None:
         try:
             rows = rows[:max(1, int(limit))]
         except (TypeError, ValueError):
             pass
 
+    rows = [{k: v for k, v in r.items() if not k.startswith("_")} for r in rows]
+
     return {
         "generated_at": int(time.time()),
         "count": len(rows),
         "rows": rows,
         "source": "Tool-Trade / DexScreener" if rows else "none",
+        "engine": FORMULA_ENGINE_VERSION,
         "filters": {
             "discovery_source": "Tool-Trade pipeline",
-            "min_liquidity_usd": 10_000,
+            "min_liquidity_usd": RADAR_MIN_LIQUIDITY,
             "requires_h1_buy": True,
             "requires_h1_volume": True,
-            "scanner_role": "FILTER_ONLY",
+            "scanner_role": "FILTER_PLUS_PHASE",
+            "meteora_only": bool(meteora),
+            "meme_only": bool(meme),
+            "stage": stage_filter,
+            "deep_scanned": funnel["deep_scanned"],
+            "max_age_h": max_age_h,
+            "min_liq": min_liq,
+            "max_liq": max_liq,
         },
         "funnel": funnel,
         "discovery_status": "OK" if discovery_diag.get("pairs", 0) else "NO_PAIRS",
     }
 
 
+def _change(p, window):
+    ch = p.get("priceChange") or {}
+    try:
+        return float(ch.get(window) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 if __name__ == "__main__":
     import argparse
-    ap = argparse.ArgumentParser()
-    ap.parse_args()
-    print(json.dumps(scan(), indent=2))
+
+    ap = argparse.ArgumentParser(description="Radar fase koin meme (POOL-INTEL-6)")
+    ap.add_argument("--limit", type=int, default=None, help="jumlah baris maksimum")
+    ap.add_argument("--deep", type=int, default=RADAR_DEEP_DEFAULT,
+                    help=f"jumlah pool yang di-deep-scan OHLCV (0-{RADAR_DEEP_MAX})")
+    ap.add_argument("--stage", default=None,
+                    help="sideway | pre-pump | running | late | dead | neutral")
+    ap.add_argument("--meme", action="store_true", help="hanya koin meme (meme_score >= 35)")
+    ap.add_argument("--meteora", action="store_true", help="hanya pool Meteora DLMM")
+    ap.add_argument("--max-age-h", type=float, default=None)
+    ap.add_argument("--min-liq", type=float, default=None)
+    ap.add_argument("--max-liq", type=float, default=None)
+    ap.add_argument("--out", default=None, help="tulis JSON ke file (default: stdout)")
+    args = ap.parse_args()
+
+    payload = scan(
+        limit=args.limit, meteora=args.meteora, meme=args.meme, stage=args.stage,
+        deep=args.deep, max_age_h=args.max_age_h, min_liq=args.min_liq, max_liq=args.max_liq,
+    )
+    text = json.dumps(json_safe(payload), indent=2)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"{len(payload['rows'])} baris ditulis ke {args.out}")
+    else:
+        print(text)

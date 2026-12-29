@@ -2,9 +2,15 @@
 
 > Branch: `arena/7404d06a-pool` · commit dasar `b965b41` · tanggal analisis 2026-12-29
 >
-> **Status implementasi:** temuan P0/P1 dan sebagian P2 sudah diperbaiki di `POOL-INTEL-5`
-> (lihat README › Perubahan `POOL-INTEL-5`). Dokumen ini dipertahankan sebagai catatan audit
-> awal — angka test di sini (23) adalah kondisi sebelum perbaikan.
+> **Status implementasi:** temuan P0/P1 dan sebagian P2 sudah diperbaiki di `POOL-INTEL-5`,
+> lalu scanner diubah menjadi **radar fase** di `POOL-INTEL-6` (lihat README › Perubahan
+> `POOL-INTEL-5` dan `POOL-INTEL-6`). Dokumen ini dipertahankan sebagai catatan audit
+> awal — angka test di sini (23) adalah kondisi sebelum perbaikan (sekarang 71).
+>
+> Catatan `POOL-INTEL-6`: baris `rows[]` **tidak lagi** `FILTER_ONLY` — setiap baris punya
+> `stage` (`DEAD/SIDEWAY/PRE-PUMP/RUNNING/LATE/NEUTRAL`) dan skor `radar`. Temuan di §"umur
+> tidak dipakai" juga sudah tidak berlaku: `age_h`, `fresh_score`, dan filter `max_age_h`
+> sekarang ada di baris radar.
 > Metode: baca seluruh source (15 file, ~2.700 baris), jalankan test, benchmark mesin Monte Carlo, jalankan `scan()` offline untuk cek jalur error.
 
 ## 0. Ringkasan eksekutif
@@ -35,7 +41,7 @@ DexScreener token-boosts (2 feed) ──┐
                                     ▼
                        scan()  gate: liq≥$10k, buys_1h≥1, vol_1h>0
                                     ▼
-                        rows[] (FILTER_ONLY, tanpa formula)
+         rows[] (gate + skor fase: sideway / prepump / stage / radar)
                                     ▼  (klik REVIEW)
    dex_pair() ──► snapshot live (DexScreener) ──► _live_range() + snapshot_monte_carlo() [Merton]
                                     │
