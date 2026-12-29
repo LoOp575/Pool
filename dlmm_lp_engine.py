@@ -61,6 +61,9 @@ class Candle: timestamp:int; open:float; high:float; low:float; close:float; vol
 @dataclass(frozen=True)
 class PoolConfig:
     active_bin_id:int; bin_step_bps:float; min_bin_id:int|None=None; max_bin_id:int|None=None
+    # Harga pasar di active bin (on-chain). Bila diisi, semua harga bin dihitung
+    # dari harga ini. Bila kosong, range center dipakai sebagai perkiraan.
+    active_price:float|None=None
 @dataclass
 class MathSnapshot:
     price:float; atr:float; atr_pct:float; volatility:float; volatility_ratio:float; z_score:float
@@ -81,6 +84,8 @@ class MonteCarloResult:
     expected_terminal_price:float; p5:float; p50:float; p95:float
     # Rata-rata bar pertama saat boundary tersentuh (None bila tak pernah keluar).
     mean_first_escape_bars:float|None=None
+    # Median bar pertama saat boundary tersentuh: lebih tahan outlier daripada mean.
+    median_first_escape_bars:float|None=None
 @dataclass
 class RiskPlan:
     risk_score:float; probability_out_of_range:float; il_proxy:float
@@ -134,8 +139,22 @@ def range_engine(m,regime,closes):
     skew=clamp(.12*(m.volume_pressure+m.liquidity_force),-.20,.20)
     lo_f=clamp(width*(1+skew),.01,.95); hi_f=clamp(width*(1-skew),.01,.95)
     lower=center*(1-lo_f); upper=center*(1+hi_f)
+    # Kontrak paling dasar sebuah range LP: harga sekarang HARUS berada di dalamnya.
+    # Saat harga menjauh dari fair value (mean_reversion_force besar), center bisa
+    # bergeser cukup jauh sehingga price < lower atau price > upper. Range seperti
+    # itu tidak bisa dipasang dan membuat semua probabilitas menyesatkan, jadi
+    # lebarkan sisi yang kurang (tanpa mengubah lebar desain lebih dari perlu).
+    containment="inside"
+    if m.price<=lower:
+        lower=min(lower,m.price*(1-width)); containment="expanded_lower"
+    if m.price>=upper:
+        upper=max(upper,m.price*(1+width)); containment="expanded_upper"
+    if containment!="inside":
+        lower=min(lower,m.price*(1-width)); upper=max(upper,m.price*(1+width))
+    effective_width=safe_div(upper-lower,2*m.price,width)
     multipliers={"atr_pct":m.atr_pct,"trend":tm,"volatility":vm,"entropy":em,"mean_reversion":mm,
-                 "directional_skew":skew,"raw_width":raw_width}
+                 "directional_skew":skew,"raw_width":raw_width,"containment":containment,
+                 "width_pct_effective":effective_width}
     if raw_width!=width: multipliers["width_clamped_from"]=raw_width
     return RangePlan(center,lower,upper,width,multipliers)
 
@@ -146,15 +165,20 @@ def bin_engine(r,pool):
     if pool.bin_step_bps<=0: raise ValueError("bin_step_bps must be > 0")
     if r.center_price<=0 or r.lower_price<=0 or r.upper_price<=0:
         raise ValueError("range price harus > 0 (cek range_engine / ATR%)")
+    # Harga acuan = harga pasar di active bin. Menebak active bin dari harga tetap
+    # dilarang; kalau harga on-chain tidak diberikan, center range dipakai sebagai
+    # perkiraan dan itu dicatat di multipliers caller.
+    active_price=float(pool.active_price or r.center_price)
+    if active_price<=0: raise ValueError("active_price harus > 0")
     step=math.log1p(pool.bin_step_bps/10000)
-    lo=pool.active_bin_id+math.floor(math.log(r.lower_price/r.center_price)/step)
-    hi=pool.active_bin_id+math.ceil(math.log(r.upper_price/r.center_price)/step)
+    lo=pool.active_bin_id+math.floor(math.log(r.lower_price/active_price)/step)
+    hi=pool.active_bin_id+math.ceil(math.log(r.upper_price/active_price)/step)
     lo=min(lo,pool.active_bin_id); hi=max(hi,pool.active_bin_id)
     if pool.min_bin_id is not None: lo=max(lo,pool.min_bin_id)
     if pool.max_bin_id is not None: hi=min(hi,pool.max_bin_id)
     ratio=1+pool.bin_step_bps/10000
-    return BinPlan(lo,pool.active_bin_id,hi,price_at_bin(r.center_price,pool.active_bin_id,lo,pool.bin_step_bps),
-                   r.center_price,price_at_bin(r.center_price,pool.active_bin_id,hi,pool.bin_step_bps),ratio)
+    return BinPlan(lo,pool.active_bin_id,hi,price_at_bin(active_price,pool.active_bin_id,lo,pool.bin_step_bps),
+                   active_price,price_at_bin(active_price,pool.active_bin_id,hi,pool.bin_step_bps),ratio)
 
 def liquidity_distribution(b,m,distribution,max_bins=201):
     ids=list(range(b.lower_bin,b.upper_bin+1)); half=max_bins//2
@@ -174,44 +198,96 @@ def liquidity_distribution(b,m,distribution,max_bins=201):
         out.append(BinLiquidity(bid,price,weight,ta*weight,tb*weight))
     return out
 
-def bootstrap_monte_carlo(closes,lower,upper,horizon_bars=24,paths=2000,seed=7):
-    """Bootstrap future log-returns and measure true range survival.
+def bootstrap_monte_carlo(closes,lower,upper,horizon_bars=24,paths=2000,seed=7,block=None):
+    """Moving-block bootstrap atas log-return historis.
 
-    p_below / p_above are TERMINAL probabilities (price at horizon) so that
-    p_below + p_inside + p_above == 1, matching the Merton snapshot engine.
-    p_out_of_range is the probability of ever touching a boundary during the
-    horizon, which is the number the risk / rebalance engines consume.
-    mean_first_escape_bars reports the average first-touch timing (bars).
+    Return pasar tidak i.i.d.: tren dan klaster volatilitas membuat sampling
+    per-bar tunggal meremehkan peluang range jebol. Karena itu sampel diambil
+    sebagai blok berurutan (overlapping blocks) yang panjangnya ~sqrt(n),
+    sehingga autokorelasi jangka pendek tetap terbawa.
+
+    p_below / p_above adalah probabilitas TERMINAL (harga di akhir horizon)
+    sehingga p_below + p_inside + p_above == 1, sama dengan mesin Merton.
+    p_out_of_range adalah probabilitas PERNAH menyentuh batas selama horizon,
+    angka yang dipakai risk / rebalance engine.
+    mean/median_first_escape_bars melaporkan waktu sentuh pertama (bar).
     """
-    rs=log_returns(closes); rng=random.Random(seed); terminals=[]; below=above=0; escapes=[]
-    for _ in range(paths):
-        p=closes[-1]; escape=None
-        for step in range(1,horizon_bars+1):
-            p*=math.exp(rng.choice(rs))
-            if escape is None and (p<lower or p>upper): escape=step
+    rs=log_returns(closes); n=len(rs)
+    block=int(block or 0) or max(1,min(n,int(round(math.sqrt(n)))))
+    block=clamp(block,1,n)
+    rng=random.Random(seed); terminals=[]; below=above=0; escapes=[]
+    for _ in range(max(1,int(paths))):
+        p=closes[-1]; escape=None; step=0
+        while step<horizon_bars:
+            start=rng.randrange(n); take=min(block,horizon_bars-step)
+            for k in range(take):
+                p*=math.exp(rs[(start+k)%n]); step+=1
+                if escape is None and (p<lower or p>upper): escape=step
         terminals.append(p)
         if escape is not None: escapes.append(escape)
         if p<lower: below+=1
         elif p>upper: above+=1
-    terminals.sort(); n=len(terminals)
-    return MonteCarloResult(paths,horizon_bars,below/n,above/n,len(escapes)/n,mean(terminals),
-                            terminals[max(0,int(.05*n)-1)],terminals[max(0,int(.50*n)-1)],terminals[max(0,int(.95*n)-1)],
-                            mean(escapes) if escapes else None)
+    terminals.sort(); m=len(terminals)
+    return MonteCarloResult(paths,horizon_bars,below/m,above/m,len(escapes)/m,mean(terminals),
+                            terminals[max(0,int(.05*m)-1)],terminals[max(0,int(.50*m)-1)],terminals[max(0,min(m-1,int(.95*m)-1))],
+                            mean(escapes) if escapes else None,
+                            statistics.median(escapes) if escapes else None)
 
-def risk_engine(m,r,mc,fee_apr=0,horizon_days=1):
-    q=safe_div(mc.expected_terminal_price,r.center_price,1); il=2*math.sqrt(q)/(1+q)-1
-    fy=max(fee_apr,0)*horizon_days/365; ratio=safe_div(fy,abs(il),float("inf"))
-    score=100*(.45*mc.p_out_of_range+.20*clamp(m.volatility_ratio/2,0,1)+.15*abs(m.z_score)/3+.10*m.trend_strength+.10*(1-abs(m.mean_reversion_force)))
+def risk_score(p_out_of_range,liquidity_quality=None,directional_pressure=None,
+               volatility_ratio=None,z_score=None):
+    """Satu-satunya definisi risk score 0..100 yang dipakai semua jalur.
+
+    Setiap komponen dinormalisasi ke 0..1 lalu bobotnya dinormalisasi ulang
+    terhadap komponen yang benar-benar tersedia (jalur snapshot tidak punya
+    ATR/z-score, jalur historis tidak selalu punya data likuiditas dalam
+    MathSnapshot). Versi lama memakai `0.15*abs(z)/3` tanpa clamp sehingga satu
+    komponen bisa menembus batas dan skor akhir bergantung pada urutan
+    pemotongan; sekarang tidak ada komponen yang tak terbatas.
+    """
+    parts=[(0.45,clamp(float(p_out_of_range or 0.0),0.0,1.0))]
+    if liquidity_quality is not None: parts.append((0.20,1.0-clamp(float(liquidity_quality),0.0,1.0)))
+    if directional_pressure is not None: parts.append((0.18,clamp(float(directional_pressure),0.0,1.0)))
+    if volatility_ratio is not None: parts.append((0.12,clamp((float(volatility_ratio)-1.0)/1.5,0.0,1.0)))
+    if z_score is not None: parts.append((0.10,clamp(abs(float(z_score))/3.0,0.0,1.0)))
+    total=sum(w for w,_ in parts) or 1.0
+    return clamp(100.0*sum(w*v for w,v in parts)/total,0.0,100.0)
+
+def fee_metrics(expected_terminal_price,center_price,fee_apr=0,horizon_days=1):
+    """IL proxy (constant-product) + fee yield horizon + rasio fee/IL.
+
+    `fee_apr` dalam PERSEN per tahun (mis. 7058 = 7058% APR, format Meteora
+    datapi), dibagi 100 agar sebanding dengan IL yang berupa fraksi. Versi lama
+    memakai fee_apr apa adanya sehingga yield bisa tampil 1.900% untuk satu hari
+    dan rasio fee/IL menjadi tidak bermakna.
+
+    Satu implementasi untuk jalur historis (engine) maupun jalur snapshot
+    (Review): rasio fee/IL tidak pernah Infinity, hanya None bila IL = 0.
+    """
+    q=safe_div(expected_terminal_price,center_price,1)
+    il=2*math.sqrt(max(q,0))/(1+max(q,0))-1 if q>0 else 0.0
+    fy=max(float(fee_apr or 0),0)/100.0*max(float(horizon_days or 0),0)/365
+    ratio=(min(safe_div(fy,abs(il),0.0),1e9) if abs(il)>1e-15 else None)
+    return il,fy,ratio
+
+def risk_engine(m,r,mc,fee_apr=0,horizon_days=1,liquidity_quality=None):
+    il,fy,ratio=fee_metrics(mc.expected_terminal_price,r.center_price,fee_apr,horizon_days)
+    directional=clamp(.5*m.trend_strength+.3*abs(m.volume_pressure)+.2*(1-abs(m.mean_reversion_force)),0,1)
+    score=risk_score(mc.p_out_of_range,liquidity_quality,directional,m.volatility_ratio,m.z_score)
     notes=[]
     if mc.p_out_of_range>=.35:notes.append("probabilitas out-of-range tinggi")
     if m.volatility_ratio>=1.5:notes.append("volatilitas meningkat")
     if abs(m.z_score)>=2:notes.append("harga jauh dari mean")
-    if fee_apr>0 and ratio<1:notes.append("fee proyeksi belum menutup IL proxy")
-    return RiskPlan(clamp(score,0,100),mc.p_out_of_range,il,fy,ratio,notes)
+    if fee_apr>0 and ratio is not None and ratio<1:notes.append("fee proyeksi belum menutup IL proxy")
+    return RiskPlan(score,mc.p_out_of_range,il,fy,ratio,notes)
 
 def rebalance_engine(m,r,mc,regime):
-    reasons=[]; boundary=min(abs(m.price-r.lower_price)/m.price,abs(r.upper_price-m.price)/m.price)
-    if boundary<=.20*r.width_pct: reasons.append("harga mendekati boundary range")
+    reasons=[]
+    # Posisi harga di dalam range 0..1 (0 = batas bawah, 1 = batas atas).
+    # Versi lama membandingkan jarak relatif harga dengan 20% x width_pct, yang
+    # mencampur satuan dan membuat hasilnya bergantung pada skew range.
+    span=max(r.upper_price-r.lower_price,1e-12)
+    pos=clamp((m.price-r.lower_price)/span,0,1)
+    if min(pos,1-pos)<=.20: reasons.append("harga mendekati boundary range")
     if regime==Regime.EXTREME: reasons.append("regime EXTREME")
     if m.volatility_ratio>=1.75: reasons.append("volatilitas melonjak")
     if mc.p_out_of_range>=.30: reasons.append("P(out-of-range) tinggi")
@@ -242,7 +318,10 @@ def format_report(p,top_bins=9):
            f"ENTROPY      : {m.entropy:.3f}",f"LIQ FORCE    : {m.liquidity_force:+.3f}",f"MEAN REVERT  : {m.mean_reversion_force:+.3f}",
            "",f"RANGE        : {r.lower_price:.10g} -> {r.center_price:.10g} -> {r.upper_price:.10g}",f"WIDTH        : {r.width_pct*100:.3f}%",
            f"BINS         : {b.lower_bin} -> {b.active_bin} -> {b.upper_bin}",f"DISTRIBUTION : {p.distribution.value}","",
-           f"MC P(OUT)    : {mc.p_out_of_range*100:.2f}%",f"MC P(BELOW)  : {mc.p_below*100:.2f}% | P(ABOVE): {mc.p_above*100:.2f}%",
+           f"MC P(OUT)    : {mc.p_out_of_range*100:.2f}% (pernah menyentuh batas)",
+           f"MC P(INSIDE) : {max(0.0,1-mc.p_below-mc.p_above)*100:.2f}% di akhir horizon | P(BELOW): {mc.p_below*100:.2f}% | P(ABOVE): {mc.p_above*100:.2f}%",
+           f"ESCAPE (bar) : mean={mc.mean_first_escape_bars if mc.mean_first_escape_bars is not None else 'tidak jebol'}"
+           f" | median={mc.median_first_escape_bars if mc.median_first_escape_bars is not None else 'tidak jebol'}",
            f"RISK SCORE   : {risk.risk_score:.1f}/100",f"IL PROXY     : {risk.il_proxy*100:.3f}%",f"FEE YIELD    : {risk.expected_fee_yield*100:.4f}%",
            "",f"REBALANCE    : {'YES' if rb.rebalance else 'NO'} ({rb.urgency})",f"REASONS      : {', '.join(rb.reasons) if rb.reasons else 'range masih sehat'}","",
            "TOP LIQUIDITY BINS:"]

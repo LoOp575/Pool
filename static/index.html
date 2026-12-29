@@ -137,13 +137,14 @@ function render(d){
  $('selected').innerHTML='<div class="token" style="font-size:18px">'+esc(x.base||'?')+'</div><div class="sub">'+esc(x.name||'')+'</div><div style="margin:10px 0"><span class="pill">'+esc(statusOf(x)[0])+'</span><span class="pill">'+esc(ageTxt(x))+'d</span></div><div class="pulse-row"><span>Age</span><b>'+ageTxt(x,2)+'d</b></div><div class="pulse-row"><span>Volume 1h</span><b>'+money(x.volume_1h)+'</b></div><div class="pulse-row"><span>Volume 6h</span><b>'+money(x.volume_6h)+'</b></div><div class="pulse-row"><span>Volume 24h</span><b>'+money(x.volume_24h)+'</b></div><div class="pulse-row"><span>Buy 1h</span><b class="green">'+x.buys_1h+'</b></div><div class="pulse-row"><span>Sell 1h</span><b class="red">'+x.sells_1h+'</b></div><div class="pulse-row"><span>Buy ratio</span><b>'+Number((x.buy_ratio_1h||0)*100).toFixed(0)+'%</b></div><div class="pulse-row"><span>Liquidity</span><b>'+money(x.liquidity)+'</b></div>';
  $('why').innerHTML='<div class="reason"><span class="dotmini"></span>Pump <b>'+esc(x.pump_window||'LIVE')+'</b></div><div class="reason"><span class="dotmini"></span>Volume 1h <b>'+money(x.volume_1h)+'</b></div><div class="reason"><span class="dotmini"></span>Buy / Sell <b>'+x.buys_1h+' / '+x.sells_1h+'</b></div><div class="reason"><span class="dotmini"></span>Age <b>'+ageTxt(x,2)+'d</b></div>';
  $('riskSnap').innerHTML='<b>FLOW</b> · BUY '+x.buys_1h+' · SELL '+x.sells_1h+' · 24H VOL '+money(x.volume_24h)+'<br><span class="muted">Klik token untuk deep Review + Monte Carlo.</span>';
- $('selected').onclick=()=>review(x.pair,(x.base||'?')+' / '+(x.quote||'?'));
+ $('selected').onclick=()=>review(x.pair,(x.base||'?')+' / '+(x.quote||'?'),x.chain);
 }
-async function review(pair,name){
+async function review(pair,name,chain){
  $('dashboard').classList.add('hidden'); $('review').style.display='block';
  $('review').innerHTML='<button onclick="back()">← Back to Radar</button><div class="card" style="margin-top:10px">Menganalisis live market <b>'+esc(name)+'</b>…</div>';
  try{
-  const d=await fetch('/api/review?pair='+encodeURIComponent(pair)).then(r=>r.json());
+  const qs='/api/review?pair='+encodeURIComponent(pair)+(chain?'&chain='+encodeURIComponent(chain):'');
+  const d=await fetch(qs).then(r=>r.json());
   if(d.error)throw Error(d.error);
   renderReview(d,name);
  }catch(e){
@@ -157,29 +158,36 @@ function renderReview(d,name){
  const px=v=>{const n=Number(v||0);return Number.isFinite(n)&&n>0?(n<0.001?n.toPrecision(6):n.toFixed(6)):'—'};
  const pct01=v=>pct(Number(v||0));
  const price=Number(d.price||0), lo=Number(r.lower||0), hi=Number(r.upper||0);
- const below=Number(mc?.p_below||0), inside=Number(mc?.p_inside ?? mc?.p_survive_range ?? 0), above=Number(mc?.p_above||0);
+ const below=Number(mc?.p_below||0), inside=Number(mc?.p_inside ?? 0), above=Number(mc?.p_above||0);
  const escape=Number(mc?.p_ever_out_of_range ?? ri.out_of_range ?? 0);
+ // survive = peluang TIDAK PERNAH menyentuh batas (dipakai keputusan);
+ // inside = peluang harga BERAKHIR di dalam range (kartu probabilitas).
+ const survive=Number(mc?.p_survive_range ?? Math.max(0,1-escape));
  const balance=above-below;
  const direction=balance>0.12?'NAIK':balance<-0.12?'TURUN':'SEIMBANG';
  const dirCls=direction==='NAIK'?'green':direction==='TURUN'?'red':'yellow';
  const rangeState=escape<0.20?'RANGE KUAT':escape<0.35?'PERLU PANTAU':'RANGE MUDAH JEBOL';
  const rangeCls=escape<0.20?'green':escape<0.35?'yellow':'red';
  const intel=d.intelligence||{};
- const decision=intel.decision||((rb.rebalance||escape>=0.35||lp<50)?'TUNGGU':'TUNGGU');
+ const decision=intel.decision||'TUNGGU';
  const decisionCls=decision==='MASUK'?'green':decision==='REBALANCE'?'red':'yellow';
  const decisionIcon=decision==='MASUK'?'✓':decision==='REBALANCE'?'↻':'⏳';
  const decisionText=intel.action_reason||'Tunggu kondisi lebih stabil sebelum membuka posisi.';
  const finalScore=Number(intel.score||0);
- const escapeBars=mc?.mean_first_escape_bars==null?null:Number(mc.mean_first_escape_bars);
- const hm=Number(mc?.horizon_minutes||0);
+ const tir=d.time_in_range||{};
+ const escapeMin=tir.expected_escape_minutes==null?null:Number(tir.expected_escape_minutes);
+ const medianMin=tir.median_escape_minutes==null?null:Number(tir.median_escape_minutes);
+ const hm=Number((d.horizon&&d.horizon.used_minutes)||mc?.horizon_minutes||0);
  const horizonTxt=hm>=1440?'24 JAM':hm>=120?Math.round(hm/60)+' JAM':hm>0?hm+' MENIT':'24 JAM';
  const model=String(mc?.model||'Merton jump-diffusion');
  const histCandles=Number(d.history||0);
  const mh=d.math||{};
  const hasHist=Number(mh.atr)>0;
  const feeApr=Number(ri.fee_apr||0);
- const hasFee=ri.fee_yield!=null&&Number.isFinite(Number(ri.fee_yield));
- const escapeText=escapeBars==null?'Belum terdeteksi':escapeBars<4?'< 1 jam':escapeBars<16?'1–4 jam':escapeBars<48?'4–12 jam':'> 12 jam';
+ const hasFee=feeApr>0;
+ const hasYield=ri.fee_yield!=null&&Number.isFinite(Number(ri.fee_yield));
+ const feeRatio=ri.fee_il_ratio==null||!Number.isFinite(Number(ri.fee_il_ratio))?null:Number(ri.fee_il_ratio);
+ const escapeText=escapeMin==null?'Belum terdeteksi':escapeMin<60?'< 1 jam':escapeMin<240?'1–4 jam':escapeMin<720?'4–12 jam':'12 jam+';
  const position=hi>lo?Math.max(0,Math.min(100,(price-lo)/(hi-lo)*100)):50;
  const fee=Number(a.lp_components?.fee_potential||0), rq=Number(a.lp_components?.range_quality_proxy||0), ds=Number(a.lp_components?.directional_safety||0);
  const meme=Number(a.meme_score||0), fresh=Number(a.fresh_score||0);
@@ -202,27 +210,30 @@ function renderReview(d,name){
      '<div class="value '+decisionCls+'" style="font-size:34px;line-height:1">'+decisionIcon+' '+decision+'</div>'+
      '<span class="pill '+rangeCls+'">'+rangeState+'</span><span class="pill '+dirCls+'">ARAH '+direction+'</span>'+
    '</div>'+
-   '<div class="sub" style="margin-top:9px;font-size:13px">'+decisionText+'</div>'+
+   '<div class="sub" style="margin-top:9px;font-size:13px">'+esc(decisionText)+'</div>'+
  '</div>'+
  '<div class="card"><div class="section-title">KENAPA?</div>'+
-   reason(inside>=0.55,'Peluang tetap di range '+pct01(inside),inside>=0.55?'Mayoritas simulasi masih berada di area yang menghasilkan fee.':'Terlalu banyak simulasi keluar dari range.')+
+   reason(survive>=0.55,'Peluang tetap di range '+pct01(survive),survive>=0.55?'Mayoritas simulasi tidak menyentuh batas range selama horizon.':'Terlalu banyak simulasi menyentuh batas range.')+
    reason(escape<0.25,'Range '+(escape<0.25?'cukup tahan':'mudah ditembus'),escape<0.25?'Peluang range pernah ditembus masih terkendali.':'Harga berpotensi cepat meninggalkan area LP.')+
    reason(Math.abs(balance)<0.12,'Gerakan '+(Math.abs(balance)<0.12?'dua arah':'satu arah'),Math.abs(balance)<0.12?'Tekanan naik dan turun relatif seimbang.':'Gerakan satu arah membuat range lebih cepat tertinggal.')+
-   (intel.reasons||[]).slice(0,2).map(x=>reason(true,'Intelijen',x)).join('')+
-   (intel.warnings||[]).slice(0,2).map(x=>reason(false,'Peringatan',x)).join('')+
+   (intel.reasons||[]).slice(0,2).map(x=>reason(true,'Intelijen',esc(x))).join('')+
+   (intel.warnings||[]).slice(0,2).map(x=>reason(false,'Peringatan',esc(x))).join('')+
  '</div>'+
  '<div class="card"><div class="section-title">RANGE LP · AREA FEE</div>'+
-   '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><div class="value" style="font-size:16px">'+px(lo)+' → '+px(hi)+'</div><span class="sub">Lebar '+num(Number(r.width_pct||0)*100,1)+'%</span></div>'+
+   '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><div class="value" style="font-size:16px">'+px(lo)+' → '+px(hi)+'</div><span class="sub">Lebar '+num(Number(r.width_pct_effective ?? r.width_pct ?? 0)*100,1)+'%</span></div>'+
    '<div class="rangebox" style="margin-top:9px"><div class="rangebar"><div class="rangeactive"></div><div class="marker" style="left:'+position+'%"><span>SEKARANG</span></div></div><div style="display:flex;justify-content:space-between;font-size:7px;color:var(--muted)"><span>BAWAH</span><span>ATAS</span></div></div>'+
    '<div class="pulse-row" style="margin-top:5px"><span>Posisi harga dalam range</span><b>'+num(position,0)+'%</b></div>'+
    '<div class="pulse-row"><span>Potensi range jebol</span><b class="'+rangeCls+'">'+pct01(escape)+'</b></div>'+
+   '<div class="pulse-row"><span>Tidak pernah jebol</span><b class="'+(survive>=0.65?'green':survive>=0.4?'yellow':'red')+'">'+pct01(survive)+'</b></div>'+
    '<div class="pulse-row"><span>Perkiraan waktu jebol</span><b>'+escapeText+'</b></div>'+
+   (r.contains_current_price===false?'<div class="pulse-row"><span>Peringatan</span><b class="red">harga live sudah di luar range historis</b></div>':'')+
+   '<div class="pulse-row"><span>Median waktu di range</span><b>'+(medianMin==null?'penuh horizon':medianMin+' menit')+'</b></div>'+
  '</div>'+
  '</div>'+
  '<div class="review-col">'+
  '<div class="card"><div class="section-title">DALAM '+horizonTxt+', KEMUNGKINANNYA</div>'+
    '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:7px">'+
-     metric('TURUN',pct01(below),'red')+metric('TETAP DI RANGE',pct01(inside),'green')+metric('NAIK',pct01(above),'blue')+
+     metric('TURUN (AKHIR)',pct01(below),'red')+metric('DI RANGE (AKHIR)',pct01(inside),'green')+metric('NAIK (AKHIR)',pct01(above),'blue')+
    '</div>'+outcome+
    '<div class="pulse-row" style="margin-top:10px"><span>Harga yang paling sering muncul</span><b>'+px(mc?.p50)+'</b></div>'+
    '<div class="pulse-row"><span>Rentang kemungkinan</span><b>'+px(mc?.p05)+' → '+px(mc?.p95)+'</b></div>'+
@@ -265,9 +276,10 @@ function renderReview(d,name){
    '<div class="pulse-row" style="margin-top:6px"><span>Data confidence</span><b>'+esc(intel.data_quality?.confidence||'LOW')+'</b></div>'+
    '<div class="pulse-row"><span>Data historis nyata</span><b>'+((intel.data_quality?.real_ohlcv_available)?'YA · '+histCandles+' CANDLE':'BELUM')+'</b></div>'+
    '<div class="pulse-row"><span>Sumber data</span><b>'+esc(String(d.data_source||'DexScreener'))+'</b></div>'+
-   (hasFee?'<div class="pulse-row"><span>Fee APR pool</span><b>'+pct01(feeApr)+'</b></div>'+
-           '<div class="pulse-row"><span>Fee yield horizon</span><b>'+pct01(Number(ri.fee_yield))+'</b></div>'+
-           '<div class="pulse-row"><span>IL proxy</span><b>'+pct01(Number(ri.il_proxy||0))+'</b></div>':'')+
+(hasFee?'<div class="pulse-row"><span>Fee APR pool</span><b>'+num(feeApr,1)+'%</b></div>':'')+
+   (hasYield?'<div class="pulse-row"><span>Fee yield horizon</span><b>'+pct01(Number(ri.fee_yield))+'</b></div>'+
+           '<div class="pulse-row"><span>IL proxy</span><b>'+pct01(Number(ri.il_proxy||0))+'</b></div>'+
+           '<div class="pulse-row"><span>Fee / IL</span><b class="'+(feeRatio!=null&&feeRatio>=1?'green':'red')+'">'+(feeRatio==null?'n/a':num(feeRatio,2)+'x')+'</b></div>':'')+
  '</div>'+
  '<div class="card"><div class="section-title">CATATAN SINGKAT</div><div class="sub">Hasil ini adalah probabilitas, bukan kepastian harga. Simulasi dihitung ulang dari kondisi pasar terbaru.</div></div>'+
  '</div></div>';

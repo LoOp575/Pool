@@ -37,7 +37,9 @@ const REVIEW = {
   data_source: 'DexScreener + GeckoTerminal',
   regime: 'NORMAL',
   range: { lower: 0.0009, center: 0.001, upper: 0.00112, width_pct: 0.11 },
-  risk: { score: 41.2, out_of_range: 0.22, fee_yield: 0.031, il_proxy: -0.008, fee_apr: 0.42 },
+  risk: { score: 41.2, out_of_range: 0.22, fee_yield: 0.031, il_proxy: -0.008, fee_apr: 42.3, fee_il_ratio: 3.9 },
+  time_in_range: { expected_escape_minutes: 450, median_escape_minutes: 420, p_survive_full_horizon: 0.78, status: 'stabil' },
+  horizon: { requested_minutes: 1440, used_minutes: 1440, bar_minutes: 15, bars_used: 96, capped: false },
   rebalance: { rebalance: false, urgency: 'NONE', reasons: [] },
   analysis: {
     lp_score: 72.5, meme_score: 61, fresh_score: 68,
@@ -76,6 +78,7 @@ const sandbox = {
     },
   },
   fetch: (url) => {
+    sandbox.lastUrl = String(url);
     const isReview = String(url).startsWith('/api/review');
     return Promise.resolve({ ok: true, json: () => Promise.resolve(isReview ? REVIEW : SCAN) });
   },
@@ -96,7 +99,8 @@ const assert = (cond, msg) => { if (!cond) { console.error('FAIL: ' + msg); proc
   assert(elements.selected.innerHTML.includes('AGE ?'), 'unknown age rendered safely');
   assert(!String(elements.status.textContent).startsWith('error'), 'no render error');
 
-  await sandbox.review('pair1', 'BOB / SOL');
+  await sandbox.review('pair1', 'BOB / SOL', 'solana');
+  assert(String(sandbox.lastUrl).includes('chain=solana'), 'review URL carries the chain of the selected row');
   await new Promise(r => setTimeout(r, 30));
   const rv = elements.review.innerHTML;
   assert(rv.includes('KEPUTUSAN POOL'), 'review header rendered');
@@ -109,8 +113,13 @@ const assert = (cond, msg) => { if (!cond) { console.error('FAIL: ' + msg); proc
   assert(rv.includes('140 candle asli'), 'real candle count shown');
   assert(rv.includes('MATH HISTORICAL'), 'historical math card rendered when OHLCV available');
   assert(rv.includes('YA · 140 CANDLE'), 'data quality shows real OHLCV');
-  assert(rv.includes('Fee APR pool') && rv.includes('42.0%'), 'actual pool fee APR rendered');
+  assert(rv.includes('Fee APR pool') && rv.includes('42.3%'), 'actual pool fee APR rendered in percent');
   assert(rv.includes('Fee yield horizon') && rv.includes('3.1%'), 'fee yield rendered');
+  assert(rv.includes('Fee / IL') && rv.includes('3.90x'), 'fee/IL ratio rendered');
+  assert(rv.includes('Tidak pernah jebol') && rv.includes('78.0%'), 'survival probability rendered separately from terminal inside');
+  assert(rv.includes('DI RANGE (AKHIR)'), 'terminal inside labelled explicitly');
+  assert(rv.includes('Median waktu di range') && rv.includes('420 menit'), 'median time-in-range rendered in minutes');
+  assert(rv.includes('4–12 jam'), 'escape time derived from minutes, not bar count');
   console.log('ALL DASHBOARD CHECKS PASSED');
   process.exit(0);
 })().catch(e => { console.error('FAIL: ' + e.stack); process.exit(1); });
