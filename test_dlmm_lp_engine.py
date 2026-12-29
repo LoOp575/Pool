@@ -65,10 +65,11 @@ class TestDLMM(unittest.TestCase):
         self.assertIsNone(wide.mean_first_escape_bars)
 
     def test_fee_yield_uses_horizon_in_days(self):
-        # 96 bar x 15 menit = 1 hari -> yield = fee_apr/365.
+        # fee_apr dalam persen: 365% APR selama 1 hari (96 bar x 15 menit)
+        # -> yield = 365/100/365 = 1% = 0.01 (fraksi).
         x=analyze(self._memecoin_candles(),PoolConfig(1000,25),fee_apr=365,
                    horizon_bars=96,mc_paths=200)
-        self.assertAlmostEqual(x.risk.expected_fee_yield,1.0,places=9)
+        self.assertAlmostEqual(x.risk.expected_fee_yield,0.01,places=12)
 
     def test_format_report_has_real_newlines(self):
         x=analyze(self._memecoin_candles(),PoolConfig(1000,25),mc_paths=200)

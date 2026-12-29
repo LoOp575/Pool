@@ -1,29 +1,47 @@
 """Pump-to-DLMM opportunity scanner. Stdlib only."""
 from __future__ import annotations
-import json, math, random, time, urllib.request, urllib.parse
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dlmm_lp_engine import Candle, math_engine, classify_regime, range_engine, bootstrap_monte_carlo, risk_engine
+import json, math, random, statistics, time, urllib.request, urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from dlmm_lp_engine import (
+    Candle, math_engine, classify_regime, range_engine,
+    bootstrap_monte_carlo, risk_engine, risk_score, fee_metrics,
+)
 
 UA="pool-dlmm-dashboard/1.0"; DEX_URL="https://api.dexscreener.com"; TIMEOUT=5
-import os
 
 GMGN_WEB_URL="https://gmgn.ai/sol/token/"
 
 def gmgn_url(token):
     return GMGN_WEB_URL + urllib.parse.quote(str(token or ""), safe="")
 
-def gmgn_rows(limit=100):
-    return []
+def json_safe(value):
+    """Bersihkan payload dari NaN/Infinity.
+
+    JSON Python menerima float('inf')/nan, tapi JSON.parse di browser tidak:
+    satu Infinity saja membuat seluruh halaman Review gagal. Nilai tak hingga
+    dikirim sebagai None (tidak ada), bukan angka palsu.
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v) for v in value]
+    return value
+
 def get_json(url):
     req=urllib.request.Request(url,headers={"User-Agent":UA,"Accept":"application/json;version=20230203"})
     with urllib.request.urlopen(req,timeout=TIMEOUT) as r:return json.loads(r.read().decode())
 
 def clamp(x,a,b):return max(a,min(b,x))
-def pct(x):return float(x or 0)
 def score01(x):return clamp(float(x),0,1)
 def safe_div(a,b,d=0):return a/b if b else d
 
-FORMULA_ENGINE_VERSION = "POOL-INTEL-4"
+FORMULA_ENGINE_VERSION = "POOL-INTEL-5"
+
+
+class NotFound(RuntimeError):
+    """Pair/pool tidak ada di sumber data (dipetakan ke HTTP 404)."""
 
 # --- Jalur A: OHLCV asli (GeckoTerminal + Meteora) -----------------------------
 # GeckoTerminal menyediakan candle OHLCV publik tanpa API key. Review memakai
@@ -215,22 +233,30 @@ def fetch_meteora_pool(pair_address):
         return None
     return out
 
-def _historical_block(candles, bar_minutes, horizon_bars, mc_paths, fee_apr=0.0):
+def _historical_block(candles, bar_minutes, horizon_bars, mc_paths, fee_apr=0.0,
+                      liquidity_quality=None):
     """Jalur A: OHLCV asli -> math -> regime -> range -> bootstrap MC -> risk."""
     m = math_engine(candles)
     regime = classify_regime(m)
     closes = [c.close for c in candles]
     r = range_engine(m, regime, closes)
     horizon_bars = max(1, int(horizon_bars))
-    # Budget komputasi: paths x bars dibatasi supaya Review tetap cepat.
-    budget = clamp(400_000 // horizon_bars, 300, max(300, int(mc_paths)))
+    requested_paths = max(1, int(mc_paths))
+    # Budget komputasi (paths x bars) dibatasi supaya Review tetap responsif,
+    # tetapi tidak pernah MELEBIHI jumlah path yang diminta caller. Jumlah
+    # yang benar-benar dipakai selalu ikut di payload (monte_carlo.paths).
+    budget = clamp(400_000 // horizon_bars, 1, requested_paths)
     res = bootstrap_monte_carlo(closes, r.lower_price, r.upper_price, horizon_bars, int(budget))
     p_inside = max(0.0, 1.0 - res.p_below - res.p_above)
-    horizon_days = horizon_bars * max(1, int(bar_minutes)) / 1440.0
-    risk = risk_engine(m, r, res, fee_apr, horizon_days)
+    horizon_minutes = horizon_bars * max(1, int(bar_minutes))
+    horizon_days = horizon_minutes / 1440.0
+    risk = risk_engine(m, r, res, fee_apr, horizon_days, liquidity_quality)
     return {
         "candles": len(candles),
         "bar_minutes": int(bar_minutes),
+        "horizon_bars": horizon_bars,
+        "horizon_minutes": horizon_minutes,
+        "paths_requested": requested_paths,
         "regime": regime.value,
         "math": {
             "price": m.price, "atr": m.atr, "atr_pct": m.atr_pct,
@@ -242,15 +268,20 @@ def _historical_block(candles, bar_minutes, horizon_bars, mc_paths, fee_apr=0.0)
         },
         "range": {
             "lower": r.lower_price, "center": r.center_price, "upper": r.upper_price,
-            "width_pct": r.width_pct, "multipliers": r.multipliers,
+            "width_pct": r.width_pct,
+            "width_pct_effective": (r.upper_price - r.lower_price) / (2 * m.price),
+            "multipliers": r.multipliers,
             "source": "Jalur A: range_engine (ATR% x multiplier)",
         },
         "monte_carlo": {
             "paths": res.paths,
+            "paths_requested": requested_paths,
             "horizon_bars": res.horizon_bars,
-            "horizon_minutes": res.horizon_bars * int(bar_minutes),
+            "bar_minutes": int(bar_minutes),
+            "horizon_minutes": horizon_minutes,
             "p_below": res.p_below,
             "p_inside": p_inside,
+            "p_inside_definition": "terminal (harga di akhir horizon)",
             "p_above": res.p_above,
             "p_out_of_range": res.p_out_of_range,
             "p_ever_out_of_range": res.p_out_of_range,
@@ -260,11 +291,12 @@ def _historical_block(candles, bar_minutes, horizon_bars, mc_paths, fee_apr=0.0)
             "p50": res.p50,
             "p95": res.p95,
             "mean_first_escape_bars": res.mean_first_escape_bars,
+            "median_first_escape_bars": res.median_first_escape_bars,
             "current_price": m.price,
             "historical_candles": len(candles),
             "historical_source": "GeckoTerminal OHLCV",
-            "model": "bootstrap Monte Carlo (historical log-returns)",
-            "model_equation": "S(t+dt) = S(t) * exp(sample log-return riil)",
+            "model": "moving-block bootstrap Monte Carlo (historical log-returns)",
+            "model_equation": "S(t+dt) = S(t) * exp(blok log-return riil berurutan)",
             "confidence": "MEDIUM",
             "range": {"lower": r.lower_price, "upper": r.upper_price},
         },
@@ -680,7 +712,8 @@ def _poisson_sample(rng, lam):
 
 
 def snapshot_monte_carlo(price, m5, h1, h6, h24, volume_1h, volume_24h, liquidity,
-                          buys, sells, transactions, lower, upper, horizon_bars=96, paths=2000):
+                          buys, sells, transactions, lower, upper, horizon_bars=96, paths=2000,
+                          seed=None):
     """
     Merton (1976) jump-diffusion Monte Carlo driven by the live DexScreener state.
 
@@ -769,7 +802,17 @@ def snapshot_monte_carlo(price, m5, h1, h6, h24, volume_1h, volume_24h, liquidit
     sigma_j = clamp(0.018 + 0.020 * liquidity_force, 0.018, 0.05)
     kappa = math.exp(mu_j + 0.5 * sigma_j * sigma_j) - 1.0
 
-    rng = random.Random()
+    # Seed diturunkan dari keadaan pasar, bukan dari jam: dua Review pada
+    # snapshot yang sama harus memberi angka yang sama (reproducible), tapi
+    # tetap berubah begitu harga/volume/tx berubah.
+    if seed is None:
+        seed = (
+            int(abs(price) * 1e9) ^ (int(volume_1h or 0) << 3) ^ (int(volume_24h or 0) << 11)
+            ^ (int(liquidity or 0) << 7) ^ (int(buys or 0) << 5) ^ int(sells or 0)
+            ^ int(round(abs(m5 or 0) * 100)) ^ int(round(abs(h1 or 0) * 100))
+        )
+    seed = int(seed) & 0x7FFFFFFF
+    rng = random.Random(seed)
     terminals = []
     below = above = 0
     first_escape_bars = []
@@ -815,15 +858,20 @@ def snapshot_monte_carlo(price, m5, h1, h6, h24, volume_1h, volume_24h, liquidit
     result = {
         "paths": n,
         "horizon_bars": int(horizon_bars),
+        "bar_minutes": 15,
         "horizon_minutes": int(horizon_bars) * 15,
         "p_below": p_below,
         "p_inside": max(0, 1 - p_below - p_above),
+        "p_inside_definition": "terminal (harga di akhir horizon)",
         "p_above": p_above,
         "p_out_of_range": p_ever,
         "p_ever_out_of_range": p_ever,
         "p_survive_range": 1.0 - p_ever,
         "mean_first_escape_bars": (
             sum(first_escape_bars) / len(first_escape_bars) if first_escape_bars else None
+        ),
+        "median_first_escape_bars": (
+            statistics.median(first_escape_bars) if first_escape_bars else None
         ),
         "expected_terminal_price": sum(terminals) / n,
         "p05": q(0.05),
@@ -859,19 +907,27 @@ def snapshot_monte_carlo(price, m5, h1, h6, h24, volume_1h, volume_24h, liquidit
             "jump_expected_multiplier_minus_one": kappa,
             "jump_probability_per_step": jump_prob_step,
             "drift_compensator_annualized": lambda_year * kappa,
-            "calibration": "Pool snapshot state -> Merton parameters"
+            "calibration": "Pool snapshot state -> Merton parameters",
+            "seed": seed
         },
         "range": {"lower": lower, "upper": upper},
     }
     return result
 
-def dex_pair(pair_address):
-    """Fetch one live Solana pair directly from DexScreener."""
-    url = f"{DEX_URL}/latest/dex/pairs/solana/{urllib.parse.quote(str(pair_address), safe='')}"
+def dex_pair(pair_address, chain=None):
+    """Ambil satu pair live dari DexScreener pada chain yang benar.
+
+    Radar sengaja lintas chain, jadi endpoint Review juga harus mengikuti chain
+    baris yang diklik. Versi lama mengunci "solana" sehingga Review pair BSC /
+    Base / Ethereum selalu gagal "Pair tidak ditemukan".
+    """
+    chain_id = str(chain or "solana").strip().lower() or "solana"
+    url = (f"{DEX_URL}/latest/dex/pairs/{urllib.parse.quote(chain_id, safe='')}/"
+           f"{urllib.parse.quote(str(pair_address), safe='')}")
     data = get_json(url)
     pairs = data.get("pairs") or []
     if not pairs:
-        raise RuntimeError("Pair tidak ditemukan di DexScreener.")
+        raise NotFound(f"Pair tidak ditemukan di DexScreener (chain {chain_id}).")
     # Prefer the exact pair address when the endpoint returns multiple markets.
     for p in pairs:
         if p.get("pairAddress") == pair_address:
@@ -884,9 +940,16 @@ def _live_range(price, h1, h6, h24):
     move = max(abs(h1) / 100, abs(h6) / 100, abs(h24) / 100, 0.01)
     width = clamp(0.018 + 0.22 * move, 0.025, 0.55)
     directional = clamp((0.45 * h1 + 0.30 * h6 + 0.25 * h24) / 100, -0.8, 0.8)
-    center = price * (1 - 0.08 * directional)
+    # Pergeseran center dibatasi 3%: dengan bobot lama (8%) harga sekarang bisa
+    # duduk terlalu dekat (bahkan di luar) batas atas/bawah saat range sempit.
+    center = price * (1 - 0.03 * directional)
     lower = center * (1 - width * (1 + max(directional, 0) * 0.20))
     upper = center * (1 + width * (1 - max(-directional, 0) * 0.20))
+    # Jaminan kontrak: harga live wajib berada di dalam range yang dilaporkan.
+    if price <= lower:
+        lower = price * (1 - width)
+    if price >= upper:
+        upper = price * (1 + width)
     return {
         "lower": lower,
         "center": center,
@@ -938,6 +1001,7 @@ def _final_intelligence(p, row, mc, range_plan, strategy="balanced",
     range_quality = float(row["lp_components"].get("range_quality_proxy", 0))
     directional_safety = float(row["lp_components"].get("directional_safety", 0))
     inside = float(mc.get("p_survive_range", 1.0 - mc.get("p_ever_out_of_range", 1))) if mc else 0.0
+    terminal_inside = float(mc.get("p_inside", max(0.0, 1.0 - (mc.get("p_below", 0) if mc else 0) - (mc.get("p_above", 0) if mc else 0)))) if mc else 0.0
     escape = float(mc.get("p_ever_out_of_range", mc.get("p_out_of_range", 1))) if mc else 1.0
     below = float(mc.get("p_below", 0)) if mc else 0.0
     above = float(mc.get("p_above", 0)) if mc else 0.0
@@ -983,7 +1047,6 @@ def _final_intelligence(p, row, mc, range_plan, strategy="balanced",
     # The decision score is deliberately gated by survival. A high-fee,
     # high-volatility pool must not win merely because it is active.
     survival = clamp(100 * inside, 0, 100)
-    risk_safety = 100 * (1 - escape)
     final_score = clamp(
         0.28 * lp +
         0.20 * fee +
@@ -996,7 +1059,7 @@ def _final_intelligence(p, row, mc, range_plan, strategy="balanced",
     if hard_wait:
         decision = "TUNGGU"
         action_reason = " / ".join(hard_wait[:2])
-    elif escape >= 0.30 or float(row["risk"]["score"]) >= 60:
+    elif escape >= 0.30 or float((row.get("risk") or {}).get("score", 0)) >= 60:
         decision = "REBALANCE"
         action_reason = "risiko range sudah meningkat"
     elif final_score >= 70 and escape < 0.25 and inside >= 0.55:
@@ -1032,14 +1095,18 @@ def _final_intelligence(p, row, mc, range_plan, strategy="balanced",
             "fee_opportunity": round(fee, 2),
             "range_quality": round(range_quality, 2),
             "directional_safety": round(directional_safety, 2),
+            # inside_probability = peluang TIDAK PERNAH menyentuh batas (yang
+            # dipakai gate keputusan). inside_terminal_probability = peluang
+            # harga berakhir di dalam range. Dua angka berbeda, dua label.
             "inside_probability": round(inside, 4),
+            "inside_terminal_probability": round(terminal_inside, 4),
             "out_of_range_probability": round(escape, 4),
-            "risk_safety": round(risk_safety, 2),
         },
         "range": range_plan,
         "probability": {
             "below": below,
             "inside": inside,
+            "inside_terminal": terminal_inside,
             "above": above,
             "ever_out_of_range": escape,
             "p05": mc.get("p05") if mc else None,
@@ -1058,14 +1125,21 @@ def _final_intelligence(p, row, mc, range_plan, strategy="balanced",
     }
 
 
-def _live_review(pair, horizon_bars=96, mc_paths=2000):
+def _live_review(pair, horizon_bars=96, mc_paths=2000, chain=None, fee_apr_override=0.0,
+                 position_active=False):
     """Run the complete live Pool Intelligence pipeline.
 
     Jalur B (snapshot) selalu jalan. Bila OHLCV asli >= 30 candle tersedia
     (GeckoTerminal), jalur A (math/range/bootstrap dari candle nyata) menjadi
     primary dan Merton tetap dibawa sebagai pembanding.
+
+    chain             -> chainId baris radar (default "solana"); radar lintas
+                         chain, jadi Review wajib mengikuti chain yang diklik
+    fee_apr_override  -> fee APR (%) dari caller, dipakai bila > 0
+    position_active   -> True bila posisi LP memang sedang terbuka, sehingga
+                         keputusan REBALANCE bisa muncul tanpa menebak posisi
     """
-    p = dex_pair(pair)
+    p = dex_pair(pair, chain)
     analysis, row = _live_analysis(p)
     ch = p.get("priceChange") or {}
     vol = p.get("volume") or {}
@@ -1090,6 +1164,18 @@ def _live_review(pair, horizon_bars=96, mc_paths=2000):
         0.55 * score01(volume_24_liq / 0.15) +
         0.45 * score01(vol_liq / 0.03), 0, 1
     )
+
+    # Komponen yang tersedia di SEMUA jalur (dipakai risk score & final intel).
+    liquidity_quality = score01(math.log1p(max(liq, 0)) / math.log1p(2_000_000))
+    directional = clamp(
+        0.42 * abs(h1) / 40 +
+        0.28 * abs(h6) / 80 +
+        0.20 * abs(h24) / 150 +
+        0.10 * abs(buy_ratio - 0.5) / 0.5, 0, 1
+    )
+
+    # Kontrak horizon API: horizon_bars = jumlah bar 15 menit.
+    horizon_minutes_requested = max(1, int(horizon_bars)) * 15
 
     live_range = _live_range(price, h1, h6, h24)
     merton_mc = None
@@ -1123,21 +1209,39 @@ def _live_review(pair, horizon_bars=96, mc_paths=2000):
             fee_pool = fetch_meteora_pool(pair)
         except Exception:
             fee_pool = None
-    fee_apr = float(fee_pool.get("apr") or 0) if fee_pool else 0.0
+    fee_apr_actual = float((fee_pool or {}).get("apr") or 0)
+    fee_apr = float(fee_apr_override or 0.0) or fee_apr_actual
+    fee_source = ("caller_override" if fee_apr_override else
+                  "Meteora datapi" if fee_pool and fee_apr_actual > 0 else None)
 
     hist = None
+    bar_minutes_used = 15
     if len(candles) >= MIN_HISTORICAL_CANDLES:
         try:
-            bar_minutes = int(ohlcv_diag.get("aggregate") or 15)
-            hist_bars = min(720, max(24, int(horizon_bars) * 15 // bar_minutes))
-            hist = _historical_block(candles, bar_minutes, hist_bars, mc_paths, fee_apr)
+            bar_minutes_used = int(ohlcv_diag.get("aggregate") or 15)
+            # Menit yang diminta -> jumlah bar candle asli. Cap 720 bar menjaga
+            # biaya simulasi tetap wajar; nilai yang benar-benar dipakai selalu
+            # dilaporkan di payload (horizon.used_minutes).
+            hist_bars = clamp(
+                int(round(horizon_minutes_requested / max(1, bar_minutes_used))), 24, 720
+            )
+            hist = _historical_block(
+                candles, bar_minutes_used, hist_bars, mc_paths, fee_apr, liquidity_quality
+            )
         except Exception as exc:
             hist = None
             ohlcv_diag["error"] = "historical engine: " + str(exc)[:160]
 
     # Primary = data terbaik yang benar-benar tersedia.
-    range_plan = hist["range"] if hist else live_range
+    range_plan = dict(hist["range"]) if hist else dict(live_range)
     mc = hist["monte_carlo"] if hist else merton_mc
+
+    # Range historis memuat harga candle terakhir, bukan harga snapshot live.
+    # Kalau pasar sudah bergerak melewati batas range, itu fakta yang harus
+    # dilaporkan (dan dipakai UI), bukan ditutupi dengan melebarkan range.
+    live_in_range = bool(range_plan.get("lower", 0) < price < range_plan.get("upper", 0))
+    range_plan["current_price"] = price
+    range_plan["contains_current_price"] = live_in_range
 
     if hist:
         analysis["prediction_status"] = "HISTORICAL_BOOTSTRAP_ACTIVE"
@@ -1146,25 +1250,28 @@ def _live_review(pair, horizon_bars=96, mc_paths=2000):
             f"{hist['bar_minutes']}m, GeckoTerminal); Merton snapshot tetap sebagai pembanding."
         )
 
-    # Keep the legacy risk fields for UI compatibility, but derive them from
-    # the same Monte Carlo result used by Final Intelligence.
-    mc_out = (
-        float(mc.get("p_ever_out_of_range", mc.get("p_out_of_range", 1)))
-        if mc else 1.0
-    )
-    liquidity_quality = score01(math.log1p(max(liq, 0)) / math.log1p(2_000_000))
-    directional = clamp(
-        0.42 * abs(h1) / 40 +
-        0.28 * abs(h6) / 80 +
-        0.20 * abs(h24) / 150 +
-        0.10 * abs(buy_ratio - 0.5) / 0.5, 0, 1
-    )
-    risk_score = clamp(100 * (
-        0.48 * mc_out +
-        0.22 * (1 - liquidity_quality) +
-        0.18 * score01(abs(h1) / 40) +
-        0.12 * abs(buy_ratio - 0.5) / 0.5
-    ), 0, 100)
+    mc_out = float(mc.get("p_ever_out_of_range", mc.get("p_out_of_range", 1))) if mc else 1.0
+    mc_survival = float(mc.get("p_survive_range", 1.0 - mc_out)) if mc else 0.0
+
+    # ---- Risiko: satu rumus (dlmm_lp_engine.risk_score) untuk kedua jalur ----
+    # Jalur A mengisi komponen volatility_ratio & z-score dari candle asli,
+    # jalur snapshot hanya p_ever + kualitas likuiditas + tekanan arah.
+    if hist:
+        risk_value = float(hist["risk"].risk_score)
+        risk_basis = "risk_engine: p_ever + likuiditas + arah + vol ratio + z-score"
+        horizon_days_used = hist["horizon_minutes"] / 1440.0
+        il_proxy, fee_yield, fee_il_ratio = fee_metrics(
+            mc.get("expected_terminal_price") or price,
+            hist["range"]["center"], fee_apr, horizon_days_used,
+        )
+    else:
+        risk_value = risk_score(mc_out, liquidity_quality, directional)
+        risk_basis = "risk_score: p_ever + likuiditas + arah (tanpa ATR/z-score: tidak ada candle)"
+        horizon_days_used = horizon_minutes_requested / 1440.0
+        il_proxy, fee_yield, fee_il_ratio = fee_metrics(
+            (mc or {}).get("expected_terminal_price") or price,
+            (live_range.get("center") or price), fee_apr, horizon_days_used,
+        )
 
     row["live_metrics"] = {
         "h1": h1, "h6": h6, "h24": h24, "m5": m5,
@@ -1176,7 +1283,10 @@ def _live_review(pair, horizon_bars=96, mc_paths=2000):
         "price_usd": price, "buys_1h": buys, "sells_1h": sells,
         "buy_pressure": round((buy_ratio - 0.5) * 2, 4),
     }
-    row["risk"] = {"score": risk_score, "out_of_range": mc_out}
+    row["risk"] = {"score": risk_value, "out_of_range": mc_out}
+    # REBALANCE hanya untuk posisi yang benar-benar terbuka; tanpa flag ini
+    # keputusan tetap MASUK / TUNGGU (tidak menebak posisi user).
+    row["position_active"] = bool(position_active)
 
     intelligence = _final_intelligence(
         p, row, mc, range_plan, strategy=row.get("lp_strategy", "BALANCED"),
@@ -1188,17 +1298,49 @@ def _live_review(pair, horizon_bars=96, mc_paths=2000):
             "real_ohlcv_available": bool(hist),
             "ohlcv_source": ohlcv_diag.get("source"),
             "meteora_bin_metadata_available": False,
-            "fee_is_actual": bool(fee_pool),
+            "fee_is_actual": bool(fee_pool and fee_apr_actual > 0),
+            "fee_source": fee_source,
         },
         regime=hist["regime"] if hist else None,
     )
 
-    # Final action for a fresh candidate can only be MASUK or TUNGGU.
-    # REBALANCE is exposed when the caller supplies an active position later.
+    # Waktu di range: diturunkan dari Monte Carlo yang sama (first-touch),
+    # bukan heuristik terpisah. bar_minutes ikut supaya menitnya benar walau
+    # candle historis 1m/5m/15m.
+    mc_bar_minutes = int((mc or {}).get("bar_minutes") or bar_minutes_used or 15)
+    escape_mean = (mc or {}).get("mean_first_escape_bars")
+    escape_median = (mc or {}).get("median_first_escape_bars")
+
+    def _to_minutes(bars):
+        return None if bars is None else int(round(float(bars) * mc_bar_minutes))
+
+    time_in_range = {
+        "basis": "Monte Carlo first-touch (p_ever_out_of_range)",
+        "bar_minutes": mc_bar_minutes,
+        "horizon_minutes": (mc or {}).get("horizon_minutes"),
+        "expected_escape_minutes": _to_minutes(escape_mean),
+        "median_escape_minutes": _to_minutes(escape_median),
+        "p_survive_full_horizon": (mc or {}).get("p_survive_range"),
+        "status": ("tidak tersedia" if not mc else
+                   "stabil" if mc_survival >= 0.65 else
+                   "waspada" if mc_survival >= 0.40 else "rapuh"),
+        "note": "Estimasi waktu, bukan jaminan holding time.",
+    }
+
+    horizon = {
+        "requested_minutes": horizon_minutes_requested,
+        "used_minutes": (hist["horizon_minutes"] if hist else horizon_minutes_requested),
+        "bar_minutes": (hist["bar_minutes"] if hist else 15),
+        "bars_used": (hist["horizon_bars"] if hist else max(1, int(horizon_bars))),
+        "paths_requested": max(200, int(mc_paths)),
+        "paths_used": (mc or {}).get("paths"),
+        "capped": bool(hist and hist["horizon_minutes"] != horizon_minutes_requested),
+    }
+
     rebalance_reasons = []
     if mc_out >= 0.30:
         rebalance_reasons.append("P(out-of-range) tinggi")
-    if risk_score >= 60:
+    if risk_value >= 60:
         rebalance_reasons.append("risiko pasar tinggi")
     if abs(buy_ratio - 0.5) >= 0.25 and abs(h1) >= 8:
         rebalance_reasons.append("tekanan arah kuat")
@@ -1221,8 +1363,15 @@ def _live_review(pair, horizon_bars=96, mc_paths=2000):
         risk_notes.append(
             "Monte Carlo memakai Merton jump-diffusion dengan kalibrasi state live."
         )
+    if fee_source == "caller_override":
+        risk_notes.append("Fee APR memakai nilai dari caller (bukan pembacaan Meteora).")
+    if hist and not live_in_range:
+        risk_notes.append(
+            "Harga live sudah keluar dari range historis (candle terakhir lebih lama dari snapshot); "
+            "range tetap dilaporkan apa adanya."
+        )
 
-    return {
+    payload = {
         "price": price,
         "formula_engine": FORMULA_ENGINE_VERSION,
         "regime": intelligence["regime"],
@@ -1235,6 +1384,7 @@ def _live_review(pair, horizon_bars=96, mc_paths=2000):
         ),
         "data_source": "DexScreener + GeckoTerminal" if hist else "DexScreener",
         "pair": p.get("pairAddress"),
+        "chain": str(p.get("chainId") or chain or "solana"),
         "token": (p.get("baseToken") or {}).get("address"),
         "dex": p.get("dexId"),
         "math": hist["math"] if hist else {
@@ -1254,24 +1404,29 @@ def _live_review(pair, horizon_bars=96, mc_paths=2000):
             "ACTIVE" if merton_mc else "UNAVAILABLE"
         ),
         "monte_carlo_error": mc_error,
+        "time_in_range": time_in_range,
+        "horizon": horizon,
         "risk": {
-            "score": risk_score,
+            "score": risk_value,
+            "score_basis": risk_basis,
             "out_of_range": mc_out,
             "out_of_range_source": (
                 "BOOTSTRAP_P_EVER_OUT_OF_RANGE" if hist else
                 "MERTON_P_EVER_OUT_OF_RANGE" if mc else "UNAVAILABLE"
             ),
-            "il_proxy": hist["risk"].il_proxy if hist else None,
-            "fee_yield": hist["risk"].expected_fee_yield if hist else None,
-            "fee_il_ratio": hist["risk"].fee_to_il_ratio if hist else None,
-            "fee_apr": fee_apr if fee_pool else None,
+            "il_proxy": il_proxy,
+            "fee_yield": fee_yield,
+            "fee_il_ratio": fee_il_ratio,
+            "fee_apr": fee_apr if fee_apr > 0 else None,
+            "fee_source": fee_source,
             "notes": risk_notes,
         },
         "rebalance": {
             "rebalance": rebalance,
-            "urgency": "HIGH" if mc_out >= 0.50 or risk_score >= 75 else "MEDIUM" if rebalance else "NONE",
+            "urgency": "HIGH" if mc_out >= 0.50 or risk_value >= 75 else "MEDIUM" if rebalance else "NONE",
             "reasons": rebalance_reasons,
         },
+        "position_active": bool(position_active),
         "history": hist["candles"] if hist else 0,
         "history_status": "REAL_OHLCV_GECKOTERMINAL" if hist else "NO_REAL_HISTORY",
         "model_status": (
@@ -1289,6 +1444,22 @@ def _live_review(pair, horizon_bars=96, mc_paths=2000):
             "Bin Meteora belum dihitung tanpa active bin + bin step metadata pool."
         ),
     }
+    # Satu gerbang terakhir: tidak ada NaN/Infinity yang boleh lolos ke JSON.
+    return json_safe(payload)
+
+
+def review_pair(pair_address, fee_apr=0, horizon_bars=96, mc_paths=2000,
+                chain=None, position_active=False):
+    """Review satu pool: snapshot live + OHLCV asli bila tersedia.
+
+    chain mengikuti baris radar (radar lintas chain), fee_apr dipakai sebagai
+    override bila caller sudah tahu APR pool, position_active menandai posisi
+    LP yang memang sedang terbuka (agar REBALANCE bisa muncul).
+    """
+    return _live_review(
+        pair_address, horizon_bars=horizon_bars, mc_paths=mc_paths, chain=chain,
+        fee_apr_override=fee_apr, position_active=position_active,
+    )
 
 
 def scan(limit=None, meteora=None):
@@ -1369,11 +1540,12 @@ def scan(limit=None, meteora=None):
             buys_24h = int(t24.get("buys") or 0)
             sells_24h = int(t24.get("sells") or 0)
 
-            if buys_1h < 1:
-                continue
+            # Dua gate terpisah supaya funnel jujur: volume dulu, lalu aktivitas.
             if v1 <= 0:
                 continue
             funnel["volume"] += 1
+            if buys_1h < 1:
+                continue
             funnel["activity"] += 1
 
             created = p.get("pairCreatedAt")
@@ -1427,13 +1599,9 @@ def scan(limit=None, meteora=None):
                 "gmgn_url": gmgn_url(token),
             }
 
-            yield_row = rows
-            # Preserve the selected pair itself for Review, without running
-            # any Pool formula during scanning.
-            if yield_row:
-                if "_rows" not in funnel:
-                    funnel["_rows"] = []
-                funnel["_rows"].append(yield_row)
+            # Simpan baris apa adanya untuk Review. Tidak ada formula Pool di
+            # tahap scan (scanner_role = FILTER_ONLY).
+            funnel.setdefault("_rows", []).append(rows)
 
         except Exception as exc:
             funnel["row_errors"] += 1
@@ -1475,11 +1643,6 @@ def scan(limit=None, meteora=None):
         "funnel": funnel,
         "discovery_status": "OK" if discovery_diag.get("pairs", 0) else "NO_PAIRS",
     }
-
-
-def review_pair(pair_address, fee_apr=0, horizon_bars=96, mc_paths=2000):
-    """Review a pool: live DexScreener snapshot + OHLCV asli bila tersedia."""
-    return _live_review(pair_address, horizon_bars=horizon_bars, mc_paths=mc_paths)
 
 
 if __name__ == "__main__":
